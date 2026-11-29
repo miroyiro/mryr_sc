@@ -150,3 +150,139 @@ def test_collect_keeps_only_visit_y(fixture_text, monkeypatch):
 
     result = asyncio.run(run())
     assert [i.external_id for i in result.items] == ["PF304185"]
+
+
+# ---------- 상세 4xx: 그 항목만 건너뜀 / 401·403·429 · 임계치 초과는 잡 실패 ----------
+SKIP_KEY = "TEST-KOPIS-SKIP-KEY"
+_skip_seq = iter(range(10**6))
+
+
+def _list_xml(ids):
+    return "<dbs>" + "".join(f"<db><mt20id>{i}</mt20id><prfnm>t{i}</prfnm></db>" for i in ids) + "</dbs>"
+
+
+def _detail_xml(mt20id):
+    return (f"<dbs><db><mt20id>{mt20id}</mt20id><prfnm>t{mt20id}</prfnm><visit>Y</visit>"
+            f"<updatedate>2026-11-20 10:00:00</updatedate></db></dbs>")
+
+
+def _collect_with(monkeypatch, ids, status_for):
+    """목록 = ids (cpage 별 100건씩), 상세는 status_for(mt20id) 가 None 이면 visit=Y, 아니면 그 상태 코드.
+    → (collector, 결과 또는 예외, 상세 요청한 mt20id 목록)"""
+    monkeypatch.setattr(settings, "KOPIS_API_KEY", SecretStr(SKIP_KEY))
+
+    async def _no_sleep(_):
+        return None
+    monkeypatch.setattr(base_api_collector, "_sleep", _no_sleep)
+    detail_calls: list[str] = []
+
+    def handler(req):
+        if req.url.path.endswith("/pblprfr"):
+            page = int(req.url.params["cpage"])
+            return httpx.Response(200, text=_list_xml(ids[(page - 1) * 100: page * 100]))
+        mt20id = req.url.path.rsplit("/", 1)[-1]
+        detail_calls.append(mt20id)
+        status = status_for(mt20id)
+        return httpx.Response(status) if status else httpx.Response(200, text=_detail_xml(mt20id))
+
+    source = SimpleNamespace(name=f"kopis-skip{next(_skip_seq)}", base_url=None,
+                             cfg=lambda k, d=None: {"delay_ms": 0}.get(k, d))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            c = KopisCollector(source, client=client)
+            try:
+                return c, await c.collect(None, {"afterdate": "20261101"})
+            except Exception as exc:   # noqa: BLE001
+                return c, exc
+
+    c, out = asyncio.run(run())
+    return c, out, sorted(set(detail_calls), key=detail_calls.index)
+
+
+def _ids(n):
+    return [f"PF{i:06d}" for i in range(n)]
+
+
+def test_detail_4xx_skips_item_and_continues(monkeypatch):
+    ids = ["PF1", "PF2", "PF3", "PF4", "PF5", "PF6"]                       # 1/6 ≈ 17% → 임계치 안
+    c, out, _ = _collect_with(monkeypatch, ids, lambda m: 404 if m == "PF1" else None)
+    assert not isinstance(out, Exception), out
+    assert [i.external_id for i in out.items] == ids[1:]
+    [skip] = c.skipped
+    assert skip["mt20id"] == "PF1" and skip["status"] == 404
+    assert SKIP_KEY not in repr(c.skipped) and "/pblprfr/PF1" in skip["message"]
+
+
+@pytest.mark.parametrize("status", [401, 403, 429])
+def test_detail_auth_or_rate_limit_fails(monkeypatch, status):
+    from src.collectors.base_api_collector import ApiError
+    _, out, _ = _collect_with(monkeypatch, ["PF1", "PF2"], lambda m: status if m == "PF1" else None)
+    assert isinstance(out, ApiError) and out.status == status
+
+
+def _threshold(monkeypatch, n, k):
+    bad = set(_ids(n)[:k])
+    return _collect_with(monkeypatch, _ids(n), lambda m: 404 if m in bad else None)
+
+
+def test_skip_count_at_limit_passes(monkeypatch):
+    from src.collectors.api import kopis
+    c, out, _ = _threshold(monkeypatch, 200, kopis.MAX_SKIP_COUNT)        # 20건 = 10% → 통과
+    assert not isinstance(out, Exception), out
+    assert len(c.skipped) == 20 and len(out.items) == 180
+
+
+def test_skip_count_over_limit_fails_early(monkeypatch):
+    from src.collectors.api import kopis
+    _, out, calls = _threshold(monkeypatch, 200, kopis.MAX_SKIP_COUNT + 1)  # 21건 → 21번째에서 바로 중단
+    assert isinstance(out, kopis.TooManySkipped), out
+    assert len(calls) == 21
+    assert SKIP_KEY not in str(out)
+
+
+def test_skip_ratio_at_limit_passes(monkeypatch):
+    c, out, _ = _threshold(monkeypatch, 10, 2)                             # 2/10 = 20% → 통과
+    assert not isinstance(out, Exception), out
+    assert len(c.skipped) == 2 and len(out.items) == 8
+
+
+def test_skip_ratio_over_limit_fails(monkeypatch):
+    from src.collectors.api import kopis
+    _, out, calls = _threshold(monkeypatch, 10, 3)                         # 3/10 = 30% → 실패
+    assert isinstance(out, kopis.TooManySkipped), out
+    assert len(calls) == 10                                                # 비율은 다 돈 뒤 판정
+
+
+# ---------- 비율 판정은 상세 조회 10건 이상일 때만 (소량에서 1~2건으로 잡이 실패하는 것 방지) ----------
+def test_skip_ratio_not_applied_below_min_sample(monkeypatch):
+    c, out, _ = _threshold(monkeypatch, 9, 3)                              # 9건 중 3건 = 33% 지만 9 < 10 → 통과
+    assert not isinstance(out, Exception), out
+    assert len(c.skipped) == 3 and len(out.items) == 6
+
+
+def test_skip_ratio_applied_at_min_sample(monkeypatch):
+    from src.collectors.api import kopis
+    _, out, _ = _threshold(monkeypatch, 10, 3)                             # 10건 중 3건 = 30%, 10 ≥ 10 → 실패
+    assert isinstance(out, kopis.TooManySkipped), out
+
+
+# ---------- 전부 건너뛰면 실패 (소량이라 개수·비율에 안 걸려도 '0건 완료'로 덮지 않음) ----------
+@pytest.mark.parametrize("n", [1, 9])
+def test_all_skipped_fails_even_small_batch(monkeypatch, n):
+    from src.collectors.api import kopis
+    _, out, calls = _threshold(monkeypatch, n, n)                          # n건 전부 404
+    assert isinstance(out, kopis.TooManySkipped), out
+    assert len(calls) == n
+
+
+def test_all_but_one_skipped_small_batch_passes(monkeypatch):
+    c, out, _ = _threshold(monkeypatch, 9, 8)                              # 9건 중 8건 — 1건은 받았으니 통과
+    assert not isinstance(out, Exception), out
+    assert len(c.skipped) == 8 and len(out.items) == 1
+
+
+def test_no_details_is_not_all_skipped(monkeypatch):
+    c, out, calls = _collect_with(monkeypatch, [], lambda m: None)         # 목록 0건 = 건너뛴 것 없음 → 정상 완료
+    assert not isinstance(out, Exception), out
+    assert out.items == [] and c.skipped == [] and calls == []

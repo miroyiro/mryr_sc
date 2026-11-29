@@ -7,7 +7,7 @@ DB 저장·이벤트 변환은 여기서 안 함 → collect_service(raw_item) �
 import xml.etree.ElementTree as ET
 from datetime import datetime, timedelta
 
-from src.collectors.base_api_collector import ApiError, BaseApiCollector
+from src.collectors.base_api_collector import ApiError, BaseApiCollector, TooManySkipped
 from src.collectors.types import CollectedItem, CollectResult
 from src.config.settings import settings
 from src.models import ScrapeTarget
@@ -27,10 +27,24 @@ FUTURE_DAYS = 365
 DEFAULT_AFTERDATE_DAYS = 7
 DEFAULT_SHCATE = "CCCD"   # 대중음악 — 코드 확인 필요
 
+# 상세 조회 4xx: 그 공연만 건너뛰고(→ collect_service 가 scrape_error 에 한 줄씩) 나머지는 계속.
+# 401·403(키·권한)·429(재시도 소진한 호출 한도)는 모든 항목에 똑같이 걸리는 문제라 건너뛰지 않고 잡 실패.
+NO_SKIP_STATUS = frozenset({401, 403, 429})
+# 건너뛴 게 이보다 많으면(>) 잡 실패: 조용히 '완료'로 끝나며 대부분을 놓치는 것 방지
+MAX_SKIP_COUNT = 20        # 개수 — 넘는 순간 남은 상세 호출 없이 바로 중단
+MAX_SKIP_RATIO = 0.2       # 비율 — 상세를 다 돈 뒤 판정
+RATIO_MIN_TOTAL = 10       # 비율은 상세 조회가 이 건수 이상일 때만 (4건 중 1건 = 25% 처럼 소량에서 잡이 실패하는 것 방지)
+# 건수와 상관없이 상세를 전부 건너뛰면 실패 (소량이라 위 두 기준에 안 걸려도 '0건 완료'로 덮지 않음)
+
 
 class KopisCollector(BaseApiCollector):
     source_name = "kopis"
     accept = "application/xml"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # 건너뛴 상세 {mt20id, status, message(키 없는 path)} → collect_service 가 scrape_error 로 남김
+        self.skipped: list[dict] = []
 
     @property
     def api_key(self) -> str:
@@ -55,13 +69,34 @@ class KopisCollector(BaseApiCollector):
                     performance_map[item["mt20id"]] = item
 
         details = []
+        total = len(performance_map)
         for mt20id in performance_map:
-            detail = await self.fetch_detail(mt20id)
+            try:
+                detail = await self.fetch_detail(mt20id)
+            except ApiError as exc:
+                if exc.status is None or not 400 <= exc.status < 500 or exc.status in NO_SKIP_STATUS:
+                    raise
+                self.skipped.append({"mt20id": mt20id, "status": exc.status, "message": str(exc)})
+                if len(self.skipped) > MAX_SKIP_COUNT:
+                    raise TooManySkipped(self._skip_summary(total)) from exc
+                continue
             # 내한 공연만
             if detail is not None and detail.get("visit") == "Y":
                 details.append(detail)
 
+        if total and len(self.skipped) == total:
+            raise TooManySkipped(self._skip_summary(total, all_skipped=True))
+        if total >= RATIO_MIN_TOTAL and len(self.skipped) / total > MAX_SKIP_RATIO:
+            raise TooManySkipped(self._skip_summary(total))
+
         return CollectResult(items=[self.to_item(d) for d in details])
+
+    def _skip_summary(self, total: int, all_skipped: bool = False) -> str:
+        head = ", ".join(f"{s['mt20id']}({s['status']})" for s in self.skipped[:5])
+        rule = ("전부 건너뜀" if all_skipped else
+                f"임계치(>{MAX_SKIP_COUNT}건 또는 >{MAX_SKIP_RATIO:.0%}, {RATIO_MIN_TOTAL}건 이상일 때) 초과")
+        return (f"kopis 상세 4xx 로 {len(self.skipped)}/{total}건 건너뜀 → {rule}: "
+                f"{head}{' …' if len(self.skipped) > 5 else ''}")
 
     def to_item(self, detail: dict) -> CollectedItem:
         """상세 1건 → raw_item 1건. 포스터는 raw_data 에만 (images 저장 X). 날짜·장소 해석은 kopis_parser."""

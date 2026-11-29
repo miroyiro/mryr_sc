@@ -239,6 +239,7 @@ def test_token_not_in_logs(caplog, tweets_json):
 
     out, seen = _run(handler, _account(), **BUDGET)
     assert len(out.items) == 2 and len(seen) == 2
-    # httpx 요청 로그는 tmdb 모듈 import 여부(테스트 순서)에 따라 나오거나 안 나오므로 X 자체 로그로 캡처 확인
+    # httpx 요청 로그는 base_api_collector 가 WARNING 으로 올려 안 나옴 → X 자체 로그로 캡처 확인
+    # (모듈 하나만 import 한 깨끗한 프로세스 확인은 test_log_secrets.py)
     assert "retry" in caplog.text and "예상 비용" in caplog.text
     assert FAKE_TOKEN not in caplog.text

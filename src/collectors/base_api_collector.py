@@ -19,6 +19,13 @@ from src.models import ScrapeSource
 
 log = logging.getLogger(__name__)
 
+# 무엇: httpx 요청 로그(INFO, 쿼리 포함 전체 URL)를 WARNING 이상만 남긴다.
+# 막는 것: KOPIS ?service=<키> · TMDB v3 ?api_key=<키> 가 'HTTP Request: GET …' 로그에 그대로 찍히는 것.
+# 왜 여기: 키를 쓰는 API 컬렉터는 전부 이 모듈을 import → main·스케줄러·scripts 어디서 돌려도 적용
+#          (registry 가 lazy import 라, 한 컬렉터 모듈에만 두면 그 모듈이 아직 안 불린 프로세스에선 안 걸림).
+# 주의: 프로세스 전역 설정. httpcore 는 DEBUG 에서만 로그하고 URL·헤더를 찍지 않아 따로 설정 안 함.
+logging.getLogger("httpx").setLevel(logging.WARNING)
+
 _sleep = asyncio.sleep   # 테스트에서 바꿔 끼워 재시도 대기를 0으로
 
 
@@ -28,6 +35,11 @@ class ApiError(Exception):
     def __init__(self, message: str, status: int | None = None):
         super().__init__(message)
         self.status = status
+
+
+class TooManySkipped(Exception):
+    """항목 단위로 건너뛴 게(예: KOPIS 상세 4xx) 임계치를 넘어 잡 전체를 실패시킴. 메시지에 키 없음.
+    건너뛴 항목은 컬렉터의 `skipped` 목록 → 잡이 성공하면 collect_service 가 scrape_error 로 남긴다."""
 
 
 class BaseApiCollector:

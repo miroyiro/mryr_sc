@@ -547,3 +547,45 @@ def test_0006_sql_merges_without_overwrite_and_keeps_enabled():
     # downgrade 는 migration 이 넣은 값과 같은 키만 뺀다 (관리자가 바꾼 값은 남김)
     assert any("config - 'batch_size'" in s and "config->'batch_size' = '20'::jsonb" in s for s in down)
     assert any("config - 'store_media'" in s and "'false'::jsonb" in s for s in down)
+
+
+# =====================================================================
+# 7) KOPIS 상세 4xx: 건너뛴 항목은 scrape_error 에 한 줄씩, 잡은 completed / 임계치 넘으면 failed
+# =====================================================================
+def _kopis_pipeline(monkeypatch, st, ids, bad):
+    from src.collectors.api.kopis import KopisCollector
+    monkeypatch.setattr(settings, "KOPIS_API_KEY", SecretStr("fake-kopis-key-0000"))
+    st["source"] = _cfg_source(f"kopis-r{next(_seq)}")
+    rows = "".join(f"<db><mt20id>{i}</mt20id></db>" for i in ids)
+
+    def handler(req):
+        if req.url.path.endswith("/pblprfr"):
+            return httpx.Response(200, text=f"<dbs>{rows if req.url.params['cpage'] == '1' else ''}</dbs>")
+        mt20id = req.url.path.rsplit("/", 1)[-1]
+        if mt20id in bad:
+            return httpx.Response(404)
+        return httpx.Response(200, text=f"<dbs><db><mt20id>{mt20id}</mt20id><visit>Y</visit></db></dbs>")
+    _use_mock_collector(monkeypatch, st, KopisCollector, handler)
+    asyncio.run(collect_service.run_scrape_job(10))
+
+
+def test_run_kopis_records_skipped_detail(monkeypatch, fake_pipeline):
+    st = fake_pipeline
+    ids = [f"PF{i}" for i in range(6)]
+    _kopis_pipeline(monkeypatch, st, ids, bad={"PF2"})                    # 1/6 ≈ 17% → 임계치 안
+    assert st["finished"] == [("completed", None)]
+    assert sorted(u["external_id"] for u in st["upserts"]) == ["PF0", "PF1", "PF3", "PF4", "PF5"]
+    [err] = st["errors"]
+    assert err["error_type"] == "item_http_404" and "PF2" in err["message"]
+    assert "fake-kopis-key-0000" not in err["message"]
+    assert st["job"].error_count == 1 and st["processed"] == [10]
+
+
+def test_run_kopis_too_many_skipped_fails_job(monkeypatch, fake_pipeline):
+    st = fake_pipeline
+    ids = [f"PF{i}" for i in range(10)]
+    _kopis_pipeline(monkeypatch, st, ids, bad={"PF0", "PF1", "PF2"})       # 3/10 = 30%, 10건 이상 → 실패
+    assert st["finished"][0][0] == "failed"
+    [err] = st["errors"]
+    assert err["error_type"] == "too_many_skipped"
+    assert st["upserts"] == [] and st["processed"] == []

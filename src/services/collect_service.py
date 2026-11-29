@@ -12,6 +12,7 @@
 """
 import logging
 
+from src.collectors.base_api_collector import TooManySkipped
 from src.collectors.registry import CollectorNotImplemented, build_collector
 from src.collectors.scraping.base_scraper import LayoutChanged, RobotsDisallowed
 from src.collectors.types import CollectedItem
@@ -75,10 +76,18 @@ async def run_scrape_job(job_id: int) -> None:
                     duplicate += 1
             if tmdb_catalog:
                 await tmdb_input.remember(session, result.items, getattr(collector, "misses", []))
+            # 항목 단위로 건너뛴 것(KOPIS 상세 4xx 등) → 한 줄씩. 잡은 completed, 나머지 항목은 저장·가공
+            skipped = getattr(collector, "skipped", [])
+            for skip in skipped:
+                await error_repository.record(
+                    session, job_type=ErrorJobType.SCRAPE, job_id=job.id,
+                    error_type=f"item_http_{skip['status']}", message=f"{skip['mt20id']}: {skip['message']}",
+                )
 
             job.total_count = len(result.items)
             job.collected_count = collected
             job.duplicate_count = duplicate
+            job.error_count += len(skipped)
             if target is not None:
                 await target_repository.mark_crawled(
                     session, target, at=now_kst(), last_seen_external_id=result.last_seen_external_id
@@ -124,6 +133,8 @@ def _error_type(exc: Exception) -> str:
         return "x_budget_not_set"
     if isinstance(exc, x_budget.XBudgetExceeded):
         return "x_budget_exceeded"
+    if isinstance(exc, TooManySkipped):
+        return "too_many_skipped"
     name = type(exc).__name__
     status = getattr(getattr(exc, "response", None), "status_code", None)
     return f"http_{status}" if status else name.lower()
