@@ -1,6 +1,8 @@
 """X(트위터) 컬렉터. 규약: XCollector(source, client=None) · collect(target, params) · aclose().
 
-- 유료(읽기 건당 과금) → scrape_source.config.monthly_budget_usd 가 없으면 요청 전에 XBudgetNotSet.
+- 유료(읽기 건당 과금) → 예산 판정은 services/x_budget.py 한 곳. 요청 전에
+  monthly_budget_usd 가 0 초과 숫자가 아니면 XBudgetNotSet, 이번 달 읽은 수 × $0.005 ≥ 예산이면 XBudgetExceeded.
+  이번 달 읽은 수(month_reads)는 collect_service 가 DB 에서 구해 넣는다 (안 넣으면 모름 → 차단).
   1회 실행 상한은 config.per_run_read_cap (기본 100건).
 - since_id 증분(target.last_seen_external_id), 원문은 수정하지 않고 그대로 저장.
 - 미디어 URL 저장은 config.store_media 가 true 일 때만 (기본 저장 X).
@@ -16,11 +18,11 @@ from src.collectors.types import CollectedItem, CollectResult
 from src.config.settings import settings
 from src.models import ScrapeTarget
 from src.models.enums import TargetType
+from src.services.x_budget import COST_PER_READ_USD, XBudgetExceeded, XBudgetNotSet, check as check_budget
 
 log = logging.getLogger(__name__)
 
 API_BASE = "https://api.x.com/2"
-COST_PER_READ_USD = 0.005     # 로그용 예상 비용 (건당)
 
 DEFAULT_MAX_RESULTS = 20
 DEFAULT_MAX_PAGES = 1
@@ -35,13 +37,13 @@ COMMON_QUERY = {
 }
 
 
-class XBudgetNotSet(Exception):
-    """monthly_budget_usd 미설정 — 과금 호출을 막는다."""
+__all__ = ["XCollector", "XBudgetNotSet", "XBudgetExceeded", "COST_PER_READ_USD"]
 
 
 class XCollector(BaseApiCollector):
     source_name = "x"
     default_delay_ms = 1000
+    month_reads: int | None = None   # 이번 달 읽은 트윗 수 (collect_service 가 실행 전에 채움)
 
     def _auth(self) -> None:
         """무엇: X_BEARER_TOKEN 을 Authorization 헤더로.
@@ -66,8 +68,7 @@ class XCollector(BaseApiCollector):
 
     async def collect(self, target: ScrapeTarget | None, params: dict | None = None) -> CollectResult:
         # 무엇: 예산·대상 검사를 모든 요청보다 먼저.  막는 것: 예산 없이 과금 / 검증 안 된 대상 수집.
-        if self.source.cfg("monthly_budget_usd") is None:
-            raise XBudgetNotSet("scrape_source.config.monthly_budget_usd 가 없어 X 호출을 막음")
+        check_budget(self.source.cfg("monthly_budget_usd"), self.month_reads)
         if target is None:
             raise ValueError("x: target 필요")
         if not target.is_verified:

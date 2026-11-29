@@ -59,7 +59,8 @@ def tweets_json(fixture_text):
     return json.loads(fixture_text("x_user_tweets.json"))
 
 
-def _run(handler, target, params=None, **cfg):
+def _run(handler, target, params=None, month_reads=0, **cfg):
+    """month_reads = 이번 달 읽은 수 (실제로는 collect_service 가 DB 에서 채움). 기본 0 = 예산 여유."""
     seen: list[httpx.Request] = []
 
     def wrapped(req):
@@ -69,6 +70,7 @@ def _run(handler, target, params=None, **cfg):
     async def run():
         async with httpx.AsyncClient(transport=httpx.MockTransport(wrapped)) as client:
             c = XCollector(_source(**cfg), client=client)
+            c.month_reads = month_reads
             try:
                 return await c.collect(target, params)
             except Exception as exc:   # noqa: BLE001

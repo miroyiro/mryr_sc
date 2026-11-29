@@ -83,7 +83,8 @@ class TmdbCollector(BaseApiCollector):
 
     # ---------- 진입점 ----------
     async def collect(self, target: ScrapeTarget | None, params: dict | None = None) -> CollectResult:
-        """params={"items":[{anime_id,title,tmdb_id?,season?,year?}], "region":"KR"} 또는 target 1건(anime_id+value)."""
+        """params={"items":[{anime_id?,anissia_no?,title,original_title?,tmdb_id?,season?,year?}], "region":"KR"}
+        또는 target 1건(anime_id+value). 배포 경로의 items 는 collect_service → services/tmdb_input 이 만든다."""
         params = params or {}
         region = params.get("region") or DEFAULT_REGION
         items = list(params.get("items") or [])
@@ -93,6 +94,9 @@ class TmdbCollector(BaseApiCollector):
         if len(items) > batch_size:
             log.info("tmdb: %d건 중 %d건만 처리 (batch_size)", len(items), batch_size)
             items = items[:batch_size]
+        if not items:
+            # 막는 것: 조회할 작품이 없는데 키 검사·외부 요청을 하는 것 → 0건으로 끝
+            return CollectResult(items=[])
 
         auth = self._auth_params()
         out: list[CollectedItem] = []
@@ -109,6 +113,10 @@ class TmdbCollector(BaseApiCollector):
         try:
             if tmdb_id is None:
                 found = await self.search(it.get("title") or "", it.get("year"), auth)
+                original = it.get("original_title")
+                if found is None and original and original != it.get("title"):
+                    # 한국어 제목이 TMDB 표기와 다를 때 원제로 한 번 더 (TMDB original_name 은 보통 일본어 원제)
+                    found = await self.search(original, it.get("year"), auth)
                 if found is None:
                     self._miss(it, "no_match")
                     return None
@@ -122,8 +130,11 @@ class TmdbCollector(BaseApiCollector):
         return self.build_item(it, detail, region, score)
 
     def _miss(self, it: dict, reason: str, tmdb_id: Any = None) -> None:
-        self.misses.append({"anime_id": it.get("anime_id"), "title": it.get("title"),
-                            "tmdb_id": tmdb_id if tmdb_id is not None else it.get("tmdb_id"), "reason": reason})
+        miss = {"anime_id": it.get("anime_id"), "title": it.get("title"),
+                "tmdb_id": tmdb_id if tmdb_id is not None else it.get("tmdb_id"), "reason": reason}
+        if it.get("anissia_no") is not None:   # 배포 경로 입력 → '못 찾음' 캐시 키 (tmdb_input.remember)
+            miss = {"anime_id": miss["anime_id"], "anissia_no": it["anissia_no"], **miss}
+        self.misses.append(miss)
 
     # ---------- 호출 ----------
     async def search(self, title: str, year: Any, auth: dict[str, str]) -> tuple[int, float] | None:
@@ -173,8 +184,11 @@ class TmdbCollector(BaseApiCollector):
             title=detail.get("name"),
             content=None,
             images=None,
+            # 스트리밍 목록이 바뀌면 hash 가 바뀌어 다시 가공 (url·title 만으로는 '같은 글'이라 duplicate 처리됨)
+            fingerprint={"streaming": streaming, "other_providers": others, "justwatch_link": link},
             raw_data={
                 "anime_id": it.get("anime_id"),
+                "anissia_no": it.get("anissia_no"),
                 "tmdb_id": tmdb_id,
                 "season_number": season,
                 "title_ko": detail.get("name"),

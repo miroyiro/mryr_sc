@@ -3,6 +3,8 @@
 흐름
   1) queued → running 을 조건부 UPDATE 로 '선점' (중복 실행 방지)
   2) 컬렉터 실행 (registry 로 소스별 클래스 선택)
+     - tmdb(대상 없음): items 를 여기서 만든다 (services/tmdb_input). 끝나면 조회한 작품을 api_cache 에
+     - x: 이번 달 읽은 수를 컬렉터에 넣어 예산 판정 (services/x_budget)
   3) raw_item upsert (UNIQUE + hash) → collected / duplicate 카운트
   4) target.last_seen_external_id 갱신 (증분 기준)
   5) 성공 시 process_job 생성 → process_service 실행
@@ -12,15 +14,25 @@ import logging
 
 from src.collectors.registry import CollectorNotImplemented, build_collector
 from src.collectors.scraping.base_scraper import LayoutChanged, RobotsDisallowed
+from src.collectors.types import CollectedItem
 from src.config.database import SessionLocal
 from src.models import ScrapeJob
 from src.models.enums import ErrorJobType, ScrapeJobStatus
-from src.services.sync_service import decode_params
 from src.repositories import error_repository, job_repository, raw_item_repository, source_repository, target_repository
+from src.services import tmdb_input, x_budget
+from src.services.sync_service import decode_params
 from src.utils.hashing import sha256_hex
 from src.utils.time import now_kst
 
 log = logging.getLogger(__name__)
+
+
+def item_hash(item: CollectedItem) -> str:
+    """raw_item.hash. fingerprint 가 None 이면 예전과 똑같은 입력 → 기존 소스 해시 불변 (재가공 폭주 방지)."""
+    parts = [item.url, item.title, item.content, item.published_at]
+    if item.fingerprint is not None:
+        parts.append(item.fingerprint)
+    return sha256_hex(*parts)
 
 
 async def run_scrape_job(job_id: int) -> None:
@@ -40,12 +52,18 @@ async def run_scrape_job(job_id: int) -> None:
         try:
             if target is not None and not target.is_verified:
                 raise PermissionError("unverified target — is_verified 대상만 수집")
+            params = decode_params(job.target)
+            tmdb_catalog = source.name == "tmdb" and target is None
+            if tmdb_catalog:
+                params = await tmdb_input.build_params(session, source, params)
             collector = build_collector(source, target)
-            result = await collector.collect(target, params=decode_params(job.target))
+            if source.name == "x":
+                collector.month_reads = await x_budget.month_reads(session, source.id)
+            result = await collector.collect(target, params=params)
 
             duplicate = 0
             for item in result.items:
-                h = sha256_hex(item.url, item.title, item.content, item.published_at)
+                h = item_hash(item)
                 r = await raw_item_repository.upsert(
                     session, source_id=source.id, scrape_job_id=job.id, external_id=item.external_id,
                     hash_=h, url=item.url, title=item.title, content=item.content, author=item.author,
@@ -55,6 +73,8 @@ async def run_scrape_job(job_id: int) -> None:
                     collected += 1
                 else:
                     duplicate += 1
+            if tmdb_catalog:
+                await tmdb_input.remember(session, result.items, getattr(collector, "misses", []))
 
             job.total_count = len(result.items)
             job.collected_count = collected
@@ -100,6 +120,10 @@ def _error_type(exc: Exception) -> str:
         return "layout_changed"
     if isinstance(exc, PermissionError):
         return "unverified_target"
+    if isinstance(exc, x_budget.XBudgetNotSet):
+        return "x_budget_not_set"
+    if isinstance(exc, x_budget.XBudgetExceeded):
+        return "x_budget_exceeded"
     name = type(exc).__name__
     status = getattr(getattr(exc, "response", None), "status_code", None)
     return f"http_{status}" if status else name.lower()

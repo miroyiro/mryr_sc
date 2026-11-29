@@ -9,18 +9,14 @@ from pydantic import BaseModel, Field
 from src.admin.deps import AdminDep, EditorDep, StoreDep, utcnow
 from src.admin.read_router import to_admin_target
 from src.admin.schemas import AdminTargetOut
+# 예산 '설정됨' 판정은 X 컬렉터와 같은 함수 (0 초과 유한 숫자만). 이 모듈에서 import 하던 코드·테스트 호환용으로 이름 유지
+from src.services.x_budget import budget_is_set
 
 router = APIRouter(prefix="/admin/api/targets", tags=["admin:write"])
 
 
 class NoteIn(BaseModel):
     admin_note: str | None = Field(None, max_length=500)   # DB VARCHAR(500) 와 같은 한도 → DB 오류 대신 422
-
-
-def budget_is_set(cfg: dict | None) -> bool:
-    """monthly_budget_usd 가 0보다 큰 숫자일 때만 '설정됨'. 없음·null·0·문자열은 미설정 취급."""
-    v = (cfg or {}).get("monthly_budget_usd")
-    return isinstance(v, int | float) and not isinstance(v, bool) and v > 0
 
 
 async def _load(store, target_id: int):

@@ -4,6 +4,8 @@
   POST /internal/kopis/sync              {afterdate?, shcate?}    (준현 컬렉터)
   POST /internal/aniplus/news/sync                                (명주, sitemap)
   POST /internal/aniplus/simulcast/sync  {season?, season_year?}  (명주, Playwright)
+  POST /internal/tmdb/sync               {limit?(≤50), region?}   (입력 = 최근 14일 애니시아 작품, services/tmdb_input)
+  X 는 sync 라우트 없음 — 즉시 실행은 POST /internal/pipeline/jobs {source_id, target_id}
   (AniList 는 리졸버라 api/resolve.py 의 /internal/anilist/sync)
 
 공통 규칙 'sync 는 202' → 잡만 큐에 넣고 job id 반환. 결과는 GET /internal/pipeline/jobs/{id}.
@@ -13,7 +15,9 @@ from fastapi import APIRouter, BackgroundTasks, status
 from src.api.deps import SessionDep, not_found
 from src.models.enums import TargetType
 from src.schemas.common import DataResponse
-from src.schemas.sync import AnissiaSyncRequest, KopisSyncRequest, SeasonSyncRequest, SyncQueuedOut
+from src.schemas.sync import (
+    AnissiaSyncRequest, KopisSyncRequest, SeasonSyncRequest, SyncQueuedOut, TmdbSyncRequest,
+)
 from src.services.collect_service import run_scrape_job
 from src.services.sync_service import SourceNotFound, enqueue_source
 
@@ -54,3 +58,9 @@ async def aniplus_news_sync(session: SessionDep, bg: BackgroundTasks):
 async def aniplus_simulcast_sync(session: SessionDep, bg: BackgroundTasks, body: SeasonSyncRequest | None = None):
     params = body.model_dump() if body else None
     return DataResponse(data=await _enqueue(session, bg, "aniplus", target_type=TargetType.SPA_PAGE, params=params))
+
+
+@router.post("/tmdb/sync", response_model=DataResponse[SyncQueuedOut], status_code=status.HTTP_202_ACCEPTED)
+async def tmdb_sync(session: SessionDep, bg: BackgroundTasks, body: TmdbSyncRequest | None = None):
+    params = body.model_dump() if body else None
+    return DataResponse(data=await _enqueue(session, bg, "tmdb", params=params))

@@ -5,6 +5,8 @@
 - processed_item upsert (uq_processed_raw: 재처리 = UPDATE, 검수 끝난 건 보존)
 - scrape_source.auto_publish = TRUE (kopis, anissia) 면 바로 publish
 - 카탈로그 보강 소스(laftel, aniplus 동시방영)는 processed_item 을 거치지 않음 → catalog_service
+- tmdb 는 카탈로그 '기록 전용': raw_item 만 남기고 parse_error·backend 호출 없음
+  (TMDB 결과에 main anime_id 가 없고, backend 스트리밍 반영 방식은 아직 미정)
 """
 import logging
 import time
@@ -37,6 +39,7 @@ PARSERS: dict[str, BaseParser] = {
     "x": EventParser(main_category="anime"),   # TODO: 아티스트 계정이면 jpop — target.artist_id 로 구분
 }
 CATALOG_ONLY_SOURCES = {"laftel"}           # + aniplus spa_page target
+RECORD_ONLY_SOURCES = {"tmdb"}              # 가공 잡은 남기되 파서·매처·backend 를 안 탐
 
 _matcher: NameMatcher | None = None
 _matcher_loaded_at = 0.0
@@ -67,6 +70,15 @@ async def run_process_for_scrape_job(scrape_job_id: int) -> int:
         sjob = await job_repository.get_scrape_job(session, scrape_job_id)
         source = await source_repository.get(session, sjob.source_id)
         target = await target_repository.get(session, sjob.target_id) if sjob.target_id else None
+
+        if source.name in RECORD_ONLY_SOURCES:
+            raws = await raw_item_repository.list_for_job(session, scrape_job_id)
+            pjob.total_count = len(raws)
+            pjob.error_message = f"record only: raw {len(raws)}건 저장, backend 반영 없음"
+            pjob.status = ProcessJobStatus.COMPLETED
+            pjob.finished_at = now_kst()
+            await session.commit()
+            return pjob.id
 
         if source.name in CATALOG_ONLY_SOURCES or (target and target.target_type == TargetType.SPA_PAGE):
             from src.services.catalog_service import link_streaming
