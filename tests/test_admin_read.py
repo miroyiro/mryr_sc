@@ -1,4 +1,4 @@
-"""(b) 읽기 API·화이트리스트·화면 서빙·/admin 500 고정 — 실제 앱(src.main.app) + 가짜 저장소, DB 없음."""
+"""(b) 읽기 API·화이트리스트·화면 서빙·/status 500 고정 — 실제 앱(src.main.app) + 가짜 저장소, DB 없음."""
 import re
 from pathlib import Path
 
@@ -14,7 +14,7 @@ from src.config.settings import settings
 from src.main import app
 from tests.admin_fake import LEAK, PASSWORD, FakeReadStore
 
-READ_PATHS = ["/admin/api/dashboard", "/admin/api/sources", "/admin/api/targets", "/admin/api/targets/1"]
+READ_PATHS = ["/status/api/dashboard", "/status/api/sources", "/status/api/targets", "/status/api/targets/1"]
 
 # 비로그인 응답에 '키 이름'으로도 나오면 안 되는 것
 PUBLIC_FORBIDDEN_KEYS = {
@@ -70,7 +70,7 @@ def client(store, monkeypatch):
 
 
 def login(client):
-    r = client.post("/admin/api/login", json={"username": "ed", "password": PASSWORD})
+    r = client.post("/status/api/login", json={"username": "ed", "password": PASSWORD})
     assert r.status_code == 200
     return r.json()["csrf_token"]
 
@@ -83,7 +83,7 @@ def test_leak_detector_itself_works():
     assert not leaks({"a": {"handle": "@ok"}}, PUBLIC_FORBIDDEN_KEYS, PUBLIC_FORBIDDEN_VALUES)
 
 
-@pytest.mark.parametrize("path", READ_PATHS + ["/admin/api/targets/2"])
+@pytest.mark.parametrize("path", READ_PATHS + ["/status/api/targets/2"])
 def test_public_responses_have_no_forbidden_fields(client, path):
     r = client.get(path)
     assert r.status_code == 200
@@ -92,14 +92,14 @@ def test_public_responses_have_no_forbidden_fields(client, path):
 
 
 def test_public_target_shows_x_handle_only(client):
-    data = client.get("/admin/api/targets").json()["data"]
+    data = client.get("/status/api/targets").json()["data"]
     by_type = {t["target_type"]: t for t in data}
     assert by_type["x_account"]["handle"] == "@miroyiro_official"
     assert by_type["board"]["handle"] is None          # URL 대상은 비로그인에게 값 숨김
 
 
 def test_public_dashboard_has_no_error_counts(client):
-    assert "error_counts" not in client.get("/admin/api/dashboard").json()
+    assert "error_counts" not in client.get("/status/api/dashboard").json()
 
 
 @pytest.mark.parametrize("path", READ_PATHS)
@@ -113,11 +113,11 @@ def test_logged_in_responses_still_hide_raw_and_stack(client, path):
 
 def test_logged_in_gets_admin_fields(client):
     login(client)
-    dash = client.get("/admin/api/dashboard").json()
+    dash = client.get("/status/api/dashboard").json()
     assert dash["error_counts"] == [{"type": "http_429", "count": 2}]
-    src = {s["name"]: s for s in client.get("/admin/api/sources").json()}
+    src = {s["name"]: s for s in client.get("/status/api/sources").json()}
     assert src["x"]["monthly_budget_usd"] == 5.0
-    t = client.get("/admin/api/targets/2").json()
+    t = client.get("/status/api/targets/2").json()
     assert t["value"].startswith("https://") and "admin_note" in t
 
 
@@ -131,7 +131,7 @@ def test_public_read_false_anonymous_is_401(client, monkeypatch, path):
 def test_public_read_false_logged_in_ok(client, monkeypatch):
     monkeypatch.setattr(settings, "PUBLIC_READ", False)
     login(client)
-    assert client.get("/admin/api/dashboard").status_code == 200
+    assert client.get("/status/api/dashboard").status_code == 200
 
 
 # --- 빈 상태 · 404 ---
@@ -139,7 +139,7 @@ def test_empty_dashboard_uses_process_start_time(store, monkeypatch):
     monkeypatch.setattr(settings, "PUBLIC_READ", True)
     app.dependency_overrides[get_store] = lambda: FakeReadStore(empty=True)
     try:
-        r = TestClient(app).get("/admin/api/dashboard")
+        r = TestClient(app).get("/status/api/dashboard")
     finally:
         app.dependency_overrides.clear()
     body = r.json()
@@ -149,16 +149,16 @@ def test_empty_dashboard_uses_process_start_time(store, monkeypatch):
 
 
 def test_unknown_target_404(client):
-    assert client.get("/admin/api/targets/999").status_code == 404
+    assert client.get("/status/api/targets/999").status_code == 404
 
 
-# --- /admin 500 고정 JSON ---
+# --- /status 500 고정 JSON ---
 @pytest.mark.parametrize("logged_in", [False, True])
 def test_admin_500_body_is_fixed_without_internal_details(store, client, logged_in):
     if logged_in:
         login(client)
     store.fail = True
-    r = client.get("/admin/api/dashboard")
+    r = client.get("/status/api/dashboard")
     assert r.status_code == 500
     assert r.json() == ADMIN_500
     for bad in (LEAK, "/srv/", "secret.py", "hunter2", "Traceback", "RuntimeError", "password"):
@@ -166,7 +166,7 @@ def test_admin_500_body_is_fixed_without_internal_details(store, client, logged_
 
 
 def test_non_admin_500_unchanged(client):
-    """/admin 밖은 기존 Starlette 기본 응답 그대로 (고정 JSON 은 /admin 만)."""
+    """/status 밖은 기존 Starlette 기본 응답 그대로 (고정 JSON 은 /status 만)."""
     async def broken_db():
         raise RuntimeError("db secret /srv/x")
         yield  # noqa — 제너레이터 의존성 모양
@@ -180,12 +180,12 @@ STATIC = Path(__file__).parent.parent / "src" / "admin" / "static"
 
 
 def test_admin_page_served_with_security_headers(client):
-    r = client.get("/admin")
+    r = client.get("/status")
     assert r.status_code == 200 and "text/html" in r.headers["content-type"]
     assert "default-src 'self'" in r.headers["content-security-policy"]
     assert r.headers["x-frame-options"] == "DENY"
-    assert client.get("/admin/static/app.js").status_code == 200
-    assert client.get("/admin/api/me").headers["cache-control"] == "no-store"
+    assert client.get("/status/static/app.js").status_code == 200
+    assert client.get("/status/api/me").headers["cache-control"] == "no-store"
 
 
 def test_frontend_has_no_inline_script_style_or_innerhtml():

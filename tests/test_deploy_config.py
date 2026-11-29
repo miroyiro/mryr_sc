@@ -16,15 +16,21 @@ def _code_lines(text: str) -> list[str]:
     return [ln.split("#")[0].strip() for ln in text.splitlines() if ln.split("#")[0].strip()]
 
 
-def test_caddy_allows_only_admin_and_health():
+def test_caddy_allows_only_status_and_health():
     matchers = [ln for ln in _code_lines(CADDY) if ln.startswith("@")]
-    assert matchers == ["@allowed path /admin /admin/* /health"]
+    assert matchers == ["@allowed path /status /status/* /health"]
     proxies = [ln for ln in _code_lines(CADDY) if ln.startswith("reverse_proxy")]
     assert proxies == ["reverse_proxy sc:8000"]          # 통과 경로는 한 곳뿐
     code = "\n".join(_code_lines(CADDY))
     assert re.search(r"handle\s*\{\s*respond 404\s*\}", code)   # 나머지 전부 404
-    assert "internal" not in code and "/docs" not in code
-    assert "admin off" in code                             # Caddy 관리 API 끔
+    assert "internal" not in code and "/docs" not in code and "openapi" not in code
+    assert "rewrite" not in code                            # 0단계: / → /status rewrite 아직 없음
+    assert "admin off" in code                             # Caddy 관리 API 끔 (전역 옵션, 경로 아님)
+
+
+def test_caddy_has_no_old_admin_path():
+    """옛 /admin 경로는 주석까지 포함해 Caddyfile 어디에도 없다 → 프록시에서 respond 404."""
+    assert "/admin" not in CADDY
 
 
 def test_proxy_port_is_localhost_only_and_not_8080():

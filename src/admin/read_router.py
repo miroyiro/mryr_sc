@@ -1,4 +1,4 @@
-"""/admin/api 읽기 — 대시보드·소스·대상 목록/상세.
+"""/status/api 읽기 — 대시보드·소스·대상 목록/상세.
 
 모든 라우트가 ReaderDep: 로그인 → Admin* 스키마, 비로그인(PUBLIC_READ=true, GET) → Public* 스키마.
 응답은 아래 to_* 함수가 필드를 하나씩 골라 만든다 → 모델에 컬럼이 늘어도 자동으로 새어 나가지 않음.
@@ -8,13 +8,14 @@ from datetime import UTC, datetime
 from fastapi import APIRouter, HTTPException, Query, status
 
 from src.admin.deps import ReaderDep, StoreDep
+from src.admin.paths import API_PREFIX
 from src.admin.schemas import (
     AdminDashboardOut, AdminSourceOut, AdminTargetList, AdminTargetOut, ErrorTypeCount, Page,
     PublicDashboardOut, PublicJobOut, PublicSourceOut, PublicTargetList, PublicTargetOut, SourceCount,
 )
 from src.api.deps import PageDep
 
-router = APIRouter(prefix="/admin/api", tags=["admin:read"])
+router = APIRouter(prefix=API_PREFIX, tags=["admin:read"])
 
 PROCESS_STARTED_AT = datetime.now(UTC)   # 잡이 하나도 없을 때 '가동 시작 시각' 대신 씀
 

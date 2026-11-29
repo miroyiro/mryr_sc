@@ -1,6 +1,6 @@
 """(a) 관리 GUI 인증·CSRF·역할·공개 읽기 — 실제 앱(src.main.app) 의 실제 라우트 + FakeReadStore, DB 없음.
 
-대표 라우트:  읽기 GET /admin/api/dashboard · editor 쓰기 PATCH /targets/1/note · admin 쓰기 POST /targets/1/verify
+대표 라우트:  읽기 GET /status/api/dashboard · editor 쓰기 PATCH /targets/1/note · admin 쓰기 POST /targets/1/verify
 """
 import asyncio
 from datetime import timedelta
@@ -16,9 +16,9 @@ from src.config.settings import settings
 from src.main import app
 from tests.admin_fake import PASSWORD, FakeReadStore
 
-READ = "/admin/api/dashboard"
-NOTE = "/admin/api/targets/1/note"       # editor 이상
-VERIFY = "/admin/api/targets/1/verify"   # admin 만 (target 1 = x_account, 예산 5 설정됨)
+READ = "/status/api/dashboard"
+NOTE = "/status/api/targets/1/note"       # editor 이상
+VERIFY = "/status/api/targets/1/verify"   # admin 만 (target 1 = x_account, 예산 5 설정됨)
 
 
 def edit(client, headers=None):
@@ -48,7 +48,7 @@ def client(store, monkeypatch):
 
 
 def login(client, username, password=PASSWORD):
-    return client.post("/admin/api/login", json={"username": username, "password": password})
+    return client.post("/status/api/login", json={"username": username, "password": password})
 
 
 # --- 비밀번호 해시 ---
@@ -68,7 +68,7 @@ def test_login_sets_secure_cookie_flags_and_hides_hash(client):
     assert body["role"] == "editor" and body["csrf_token"]
     assert "password" not in r.text and "scrypt$" not in r.text
     cookie = r.headers["set-cookie"].lower()
-    assert "httponly" in cookie and "samesite=lax" in cookie and "path=/admin" in cookie
+    assert "httponly" in cookie and "samesite=lax" in cookie and "path=/status" in cookie
     assert "secure" not in cookie                    # COOKIE_SECURE 기본 false (로컬 http)
 
 
@@ -125,7 +125,7 @@ def test_reader_dep_rejects_anonymous_non_get_even_if_public(monkeypatch):
 
 
 def test_me_anonymous_has_no_secret(client):
-    r = client.get("/admin/api/me")
+    r = client.get("/status/api/me")
     assert r.status_code == 200
     assert r.json() == {"authenticated": False, "public_read": False,
                         "username": None, "role": None, "csrf_token": None}
@@ -164,12 +164,12 @@ def test_logged_in_reader_ok_even_if_public_read_false(client):
 def test_logout_requires_csrf_and_invalidates_session(client, store):
     csrf = login(client, "ed").json()["csrf_token"]
     cookie = client.cookies.get("mryr_admin")
-    assert client.post("/admin/api/logout").status_code == 403         # CSRF 없이 로그아웃 X
-    assert client.post("/admin/api/logout", headers={"X-CSRF-Token": csrf}).status_code == 204
+    assert client.post("/status/api/logout").status_code == 403         # CSRF 없이 로그아웃 X
+    assert client.post("/status/api/logout", headers={"X-CSRF-Token": csrf}).status_code == 204
     assert store.sessions == {}
     # 지워진 쿠키를 다시 실어 보내도 무효
-    client.cookies.set("mryr_admin", cookie, path="/admin")
-    assert client.get("/admin/api/me").json()["authenticated"] is False
+    client.cookies.set("mryr_admin", cookie, path="/status")
+    assert client.get("/status/api/me").json()["authenticated"] is False
     assert edit(client, {"X-CSRF-Token": csrf}).status_code == 401
 
 

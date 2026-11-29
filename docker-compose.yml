@@ -1,5 +1,5 @@
 # 미니PC 배포용 (db + sc + proxy). 실행: docker compose up -d --build
-# 외부 공개(Tailscale Funnel)는 proxy(Caddy) 만 → /admin·/health 만 통과. sc:8000 은 직접 공개하지 않음
+# 외부 공개(Tailscale Funnel)는 proxy(Caddy) 만 → /status·/health 만 통과. sc:8000 은 직접 공개하지 않음
 # 로컬 개발 DB 만 필요하면 docker-compose.dev.yml 사용.
 # .env 필수: POSTGRES_PASSWORD (영숫자만 — DATABASE_URL 에 그대로 들어감)
 name: mryr_sc

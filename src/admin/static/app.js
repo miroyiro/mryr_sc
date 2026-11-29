@@ -15,7 +15,7 @@ async function api(path, { method = "GET", body } = {}) {
   if (method !== "GET" && state.me && state.me.csrf_token) headers["X-CSRF-Token"] = state.me.csrf_token;
   let resp;
   try {
-    resp = await fetch("/admin/api" + path, {
+    resp = await fetch("/status/api" + path, {
       method, headers, credentials: "same-origin",
       body: body === undefined ? undefined : JSON.stringify(body),
     });

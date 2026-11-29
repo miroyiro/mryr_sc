@@ -68,11 +68,11 @@ app = FastAPI(
 )
 
 app.include_router(health.router)
-# 관리 GUI: /admin/** 만. internal 키 대신 세션·CSRF·역할 (src/admin/deps.py). 공개 프록시는 /admin·/health 만 통과
+# 수집 현황 화면: /status/** 만 (접두어는 src/admin/paths.py). internal 키 대신 세션·CSRF·역할 (src/admin/deps.py). 공개 프록시는 /status·/health 만 통과
 app.include_router(admin_auth.router)
 app.include_router(admin_read.router)
 app.include_router(admin_write.router)
-admin_web.install(app)   # /admin 화면·보안 헤더·/admin 500 고정 JSON
+admin_web.install(app)   # /status 화면·보안 헤더·/status 500 고정 JSON
 for r in INTERNAL_ROUTERS:
     app.include_router(r, dependencies=[Depends(require_internal_key)])
 

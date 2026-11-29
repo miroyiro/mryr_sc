@@ -1,4 +1,4 @@
-"""/admin/api 쓰기 — 이번 범위는 두 개뿐: 메모(editor 이상) · X 대상 verify(admin).
+"""/status/api 쓰기 — 이번 범위는 두 개뿐: 메모(editor 이상) · X 대상 verify(admin).
 
 추가·삭제·일시정지·예산 설정은 만들지 않음 (그건 기존 /internal API 로).
 권한은 EditorDep/AdminDep 가 세션(401) → CSRF(403) → 역할(403) 순서로 검사. 화면 버튼 숨김과 무관하게 서버가 막음.
@@ -7,12 +7,13 @@ from fastapi import APIRouter, HTTPException, status
 from pydantic import BaseModel, Field
 
 from src.admin.deps import AdminDep, EditorDep, StoreDep, utcnow
+from src.admin.paths import API_PREFIX
 from src.admin.read_router import to_admin_target
 from src.admin.schemas import AdminTargetOut
 # 예산 '설정됨' 판정은 X 컬렉터와 같은 함수 (0 초과 유한 숫자만). 이 모듈에서 import 하던 코드·테스트 호환용으로 이름 유지
 from src.services.x_budget import budget_is_set
 
-router = APIRouter(prefix="/admin/api/targets", tags=["admin:write"])
+router = APIRouter(prefix=f"{API_PREFIX}/targets", tags=["admin:write"])
 
 
 class NoteIn(BaseModel):

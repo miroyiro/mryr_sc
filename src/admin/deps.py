@@ -1,4 +1,4 @@
-"""/admin/api/* 권한 의존성. 읽기·쓰기 검사는 전부 여기서 → 라우터에서 빠뜨릴 수 없게 한 곳에 모음.
+"""/status/api/* 권한 의존성. 읽기·쓰기 검사는 전부 여기서 → 라우터에서 빠뜨릴 수 없게 한 곳에 모음.
 
 - require_reader : 로그인 사용자, 또는 PUBLIC_READ=true 일 때 비로그인 GET 만. 그 외 401
 - require_editor / require_admin : 세션(401) → CSRF 헤더(403) → 역할(403) 순서. PUBLIC_READ 와 무관

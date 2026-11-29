@@ -1,0 +1,93 @@
+"""0단계: 화면·정적·API 접두어 /admin → /status. 옛 /admin 은 앱에서 열리지 않음 (리다이렉트 없음).
+
+실제 앱(src.main.app) + 가짜 저장소, DB 없음. 프록시(Caddy) 규칙은 test_deploy_config.py.
+"""
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+
+from src.admin import paths
+from src.admin.deps import get_store
+from src.admin.security import login_limiter
+from src.config.settings import settings
+from src.main import app
+from tests.admin_fake import PASSWORD, FakeReadStore
+
+STATIC = Path(__file__).parent.parent / "src" / "admin" / "static"
+FRONTEND_FILES = ("index.html", "app.js", "app.css")   # 정적 폴더의 다른 파일(이미지 등)은 보지 않음
+
+
+@pytest.fixture
+def store():
+    s = FakeReadStore()
+    s.add_user("ed", "editor")
+    return s
+
+
+@pytest.fixture
+def client(store, monkeypatch):
+    monkeypatch.setattr(settings, "PUBLIC_READ", True)
+    login_limiter.reset()
+    app.dependency_overrides[get_store] = lambda: store
+    yield TestClient(app)
+    app.dependency_overrides.clear()
+
+
+def test_prefix_constants():
+    assert paths.UI_PREFIX == "/status"
+    assert paths.STATIC_PREFIX == "/status/static"
+    assert paths.API_PREFIX == "/status/api"
+    assert paths.COOKIE_PATH == "/status"
+
+
+def test_status_page_served_with_security_headers(client):
+    r = client.get("/status")
+    assert r.status_code == 200 and "text/html" in r.headers["content-type"]
+    assert "default-src 'self'" in r.headers["content-security-policy"]
+    assert r.headers["x-frame-options"] == "DENY"
+    assert client.get("/status/static/app.js").status_code == 200
+    assert client.get("/status/api/me").headers["cache-control"] == "no-store"
+
+
+@pytest.mark.parametrize("method,path", [
+    ("GET", "/admin"), ("GET", "/admin/"), ("GET", "/admin/static/app.js"),
+    ("GET", "/admin/api/me"), ("GET", "/admin/api/dashboard"), ("POST", "/admin/api/login"),
+])
+def test_old_admin_paths_are_404(client, method, path):
+    r = client.request(method, path, json={"username": "ed", "password": PASSWORD})
+    assert r.status_code == 404
+
+
+def test_cookie_path_is_status(client):
+    r = client.post("/status/api/login", json={"username": "ed", "password": PASSWORD})
+    assert r.status_code == 200
+    cookie = r.headers["set-cookie"].lower()
+    assert "path=/status" in cookie and "path=/admin" not in cookie
+    out = client.post("/status/api/logout", headers={"X-CSRF-Token": r.json()["csrf_token"]})
+    assert out.status_code == 204
+    deleted = out.headers["set-cookie"].lower()
+    assert "path=/status" in deleted and "path=/admin" not in deleted
+
+
+@pytest.mark.parametrize("path,expected", [
+    ("/status", True), ("/status/", True), ("/status/api/me", True), ("/status/static/app.js", True),
+    ("/statusx", False), ("/status-old", False), ("/admin", False), ("/admin/api/me", False),
+    ("/health", False), ("/", False),
+])
+def test_is_ui_path(path, expected):
+    """보안 헤더·500 고정 JSON 범위. /statusX 같은 다른 경로는 포함하지 않는다."""
+    assert paths.is_ui_path(path) is expected
+
+
+@pytest.mark.parametrize("name", FRONTEND_FILES)
+def test_frontend_has_no_admin_path(name):
+    assert "/admin" not in (STATIC / name).read_text(encoding="utf-8")
+
+
+def test_index_assets_use_status_prefix():
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    assert f'href="{paths.STATIC_PREFIX}/app.css"' in html
+    assert f'src="{paths.STATIC_PREFIX}/app.js"' in html
+    js = (STATIC / "app.js").read_text(encoding="utf-8")
+    assert f'fetch("{paths.API_PREFIX}"' in js

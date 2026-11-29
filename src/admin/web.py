@@ -1,9 +1,10 @@
-"""관리 GUI 화면 서빙 + /admin 보안 헤더 + 500 응답 고정. main.py 에서 install(app) 한 번.
+"""수집 현황 화면 서빙 + /status 보안 헤더 + 500 응답 고정. main.py 에서 install(app) 한 번.
 
-- GET /admin          → static/index.html (데이터 없는 껍데기. 데이터는 JS 가 /admin/api 로 받음)
-- /admin/static/*     → css·js
-- /admin/** 의 처리 안 된 예외 → 고정 JSON (예외 메시지·stack·경로를 응답에 안 넣음. 로그에는 남음)
+- GET /status          → static/index.html (데이터 없는 껍데기. 데이터는 JS 가 /status/api 로 받음)
+- /status/static/*     → css·js
+- /status/** 의 처리 안 된 예외 → 고정 JSON (예외 메시지·stack·경로를 응답에 안 넣음. 로그에는 남음)
 - 그 외 경로 500 은 지금과 똑같이 'Internal Server Error' 텍스트 (/internal 동작 불변)
+접두어는 paths.py 한 곳. 옛 /admin 은 등록하지 않음 (404, 리다이렉트 없음).
 """
 import logging
 from pathlib import Path
@@ -11,6 +12,8 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 from fastapi.staticfiles import StaticFiles
+
+from src.admin.paths import API_PREFIX, STATIC_PREFIX, UI_PREFIX, is_ui_path
 
 STATIC_DIR = Path(__file__).parent / "static"
 log = logging.getLogger("miroyiro-scrap.admin")
@@ -27,25 +30,25 @@ SECURITY_HEADERS = {
 
 
 def install(app: FastAPI) -> None:
-    @app.get("/admin", include_in_schema=False)
+    @app.get(UI_PREFIX, include_in_schema=False)
     async def admin_page():
         return FileResponse(STATIC_DIR / "index.html")
 
-    app.mount("/admin/static", StaticFiles(directory=STATIC_DIR), name="admin-static")
+    app.mount(STATIC_PREFIX, StaticFiles(directory=STATIC_DIR), name="admin-static")
 
     @app.middleware("http")
     async def admin_headers(request: Request, call_next):
         resp = await call_next(request)
         path = request.url.path
-        if path == "/admin" or path.startswith("/admin/"):
+        if is_ui_path(path):
             resp.headers.update(SECURITY_HEADERS)
-            if path.startswith("/admin/api/"):
+            if path.startswith(API_PREFIX + "/"):
                 resp.headers["Cache-Control"] = "no-store"   # 로그인 응답이 브라우저·프록시 캐시에 안 남게
         return resp
 
     @app.exception_handler(Exception)
     async def unhandled(request: Request, exc: Exception):
         log.exception("unhandled error on %s", request.url.path)   # 원인은 서버 로그에만
-        if request.url.path.startswith("/admin"):
+        if is_ui_path(request.url.path):
             return JSONResponse(status_code=500, content=ADMIN_500)
         return PlainTextResponse("Internal Server Error", status_code=500)   # Starlette 기본과 동일

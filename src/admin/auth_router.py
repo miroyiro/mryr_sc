@@ -1,4 +1,4 @@
-"""/admin/api/login · logout · me — 관리 GUI 로그인. 회원가입 없음 (계정은 scripts/create_admin.py)."""
+"""/status/api/login · logout · me — 관리 GUI 로그인. 회원가입 없음 (계정은 scripts/create_admin.py)."""
 from datetime import timedelta
 from typing import Annotated
 
@@ -6,10 +6,11 @@ from fastapi import APIRouter, Cookie, HTTPException, Response, status
 from pydantic import BaseModel, Field
 
 from src.admin.deps import SESSION_COOKIE, EditorDep, PrincipalDep, StoreDep, utcnow
+from src.admin.paths import API_PREFIX, COOKIE_PATH
 from src.admin.security import DUMMY_HASH, login_limiter, new_token, token_hash, verify_password
 from src.config.settings import settings
 
-router = APIRouter(prefix="/admin/api", tags=["admin:auth"])
+router = APIRouter(prefix=API_PREFIX, tags=["admin:auth"])
 
 
 class LoginIn(BaseModel):
@@ -29,7 +30,7 @@ def _set_session_cookie(resp: Response, token: str) -> None:
     resp.set_cookie(
         SESSION_COOKIE, token,
         max_age=settings.SESSION_TTL_HOURS * 3600,
-        path="/admin",              # /internal·/health 요청엔 쿠키가 안 붙음
+        path=COOKIE_PATH,           # /status 아래만. /internal·/health 요청엔 쿠키가 안 붙음
         httponly=True,              # JS(XSS) 로 쿠키를 못 읽음
         samesite="lax",             # 다른 사이트에서 보낸 POST 에는 쿠키가 안 붙음
         secure=settings.COOKIE_SECURE,   # Funnel(HTTPS) 운영에서 true
@@ -68,7 +69,7 @@ async def logout(
     """세션 행 삭제 → 같은 쿠키를 다시 보내도 즉시 무효. CSRF 필수 (남이 강제로 로그아웃 못 시키게)."""
     if token:
         await store.delete_session(token_hash(token))
-    response.delete_cookie(SESSION_COOKIE, path="/admin", httponly=True, samesite="lax",
+    response.delete_cookie(SESSION_COOKIE, path=COOKIE_PATH, httponly=True, samesite="lax",
                            secure=settings.COOKIE_SECURE)
 
 
