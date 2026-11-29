@@ -7,6 +7,9 @@ import hmac
 import secrets
 import time
 from collections.abc import Callable
+from datetime import date, datetime
+
+from src.utils.time import KST, now_kst
 
 # --- 비밀번호 해시 (hashlib.scrypt) ---
 SCRYPT_N = 2**14   # CPU·메모리 비용. 클수록 무차별 대입이 느려짐 (1회 약 수십 ms, 메모리 = 128*N*R = 16MB)
@@ -94,3 +97,31 @@ class LoginLimiter:
 
 
 login_limiter = LoginLimiter()
+
+
+# --- 하루 호출 횟수 제한 (메모리, KST 날짜별) ---
+class DailyLimiter:
+    """유료 외부 호출(X users/by) 의 하루(KST) 최대 횟수. try_take() 가 True 일 때만 호출한다.
+
+    - 호출 '직전'에 칸을 먹는다: 실패·타임아웃이어도 과금됐을 수 있으므로 성공 뒤에 세지 않음
+    - limit 은 함수로 받아 매번 읽음 → 설정을 바꾸면 바로 반영 (테스트 monkeypatch 포함)
+    - 메모리 저장: workers=1 이라 프로세스 하나에서 일관됨. 재시작하면 그날 카운트가 0 으로 초기화됨 (한계)
+    """
+
+    def __init__(self, limit: Callable[[], int], clock: Callable[[], datetime] = now_kst):
+        self.limit = limit
+        self.clock = clock
+        self._day: date | None = None
+        self._count = 0
+
+    def try_take(self) -> bool:
+        today = self.clock().astimezone(KST).date()
+        if today != self._day:              # KST 자정이 지나면 새로 셈
+            self._day, self._count = today, 0
+        if self._count >= self.limit():
+            return False
+        self._count += 1
+        return True
+
+    def reset(self) -> None:   # 테스트용
+        self._day, self._count = None, 0

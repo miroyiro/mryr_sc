@@ -6,13 +6,17 @@
   1회 실행 상한은 config.per_run_read_cap (기본 100건).
 - since_id 증분(target.last_seen_external_id), 원문은 수정하지 않고 그대로 저장.
 - 미디어 URL 저장은 config.store_media 가 true 일 때만 (기본 저장 X).
-- target 은 is_verified 인 것만. x_account 는 x_user_id 필수 (handle → id 조회 호출을 하지 않음).
+- target 은 is_verified 인 것만. x_account 는 x_user_id 필수 (수집 중엔 handle → id 조회 호출을 하지 않음).
+- lookup_user(handle): 관리 화면 X 계정 추가 때만 쓰는 users/by 조회 (유료 $0.01/명, 1회 시도·재시도 없음).
 """
 import logging
 from datetime import datetime
 from typing import Any
+from urllib.parse import urlsplit
 
-from src.collectors.base_api_collector import BaseApiCollector
+import httpx
+
+from src.collectors.base_api_collector import ApiError, BaseApiCollector
 from src.collectors.scraping.base_scraper import LayoutChanged
 from src.collectors.types import CollectedItem, CollectResult
 from src.config.settings import settings
@@ -37,7 +41,12 @@ COMMON_QUERY = {
 }
 
 
-__all__ = ["XCollector", "XBudgetNotSet", "XBudgetExceeded", "COST_PER_READ_USD"]
+__all__ = ["XCollector", "XBudgetNotSet", "XBudgetExceeded", "XUserNotFound", "COST_PER_READ_USD"]
+
+
+class XUserNotFound(Exception):
+    """users/by 응답에 요청한 핸들(대소문자 무시)의 id 가 없음.
+    없는 핸들일 때 X 가 실제로 어떤 모양(data 없음 / errors)으로 주는지는 확인 안 됨 → 둘 다 이걸로."""
 
 
 class XCollector(BaseApiCollector):
@@ -108,6 +117,35 @@ class XCollector(BaseApiCollector):
 
         log.info("x: %s 읽음 %d건, 예상 비용 $%.3f", target.value, read, read * COST_PER_READ_USD)
         return CollectResult(items=items, last_seen_external_id=newest or target.last_seen_external_id)
+
+    async def lookup_user(self, handle: str) -> str:
+        """무엇: 핸들 → X user_id (숫자 문자열). GET /2/users/by?usernames=<handle>.
+        확인한 응답 필드는 data[].id · data[].username 뿐 (11/29 실응답). name 등 나머지·errors 모양은 확인 안 됨.
+        막는 것:
+          - 중복 과금: base get() 은 429·5xx 를 최대 HTTP_MAX_RETRIES 번 재시도 → 조회 1번이 여러 번 과금될 수 있음.
+            그래서 여기는 1회만 요청하고 실패하면 바로 ApiError (일일 한도 카운트 1 = 요청 1).
+          - 토큰 누출: 토큰은 Authorization 헤더로만, 실패 메시지는 경로만 (쿼리·헤더 X).
+          - 다른 사람 id 저장: 응답의 username 이 요청 핸들과 같을 때만 그 id 를 씀."""
+        self._auth()                                    # 토큰 없으면 RuntimeError (요청 0건)
+        url = f"{API_BASE}/users/by"
+        where = f"{self.source.name} GET {urlsplit(url).path}"
+        await self.gate.wait()
+        try:
+            resp = await self.client.get(url, params={"usernames": handle})
+        except httpx.TransportError as exc:             # 타임아웃·연결 오류 (TimeoutException 포함)
+            raise ApiError(f"{where} → {type(exc).__name__}") from None
+        if resp.status_code >= 400:
+            raise ApiError(f"{where} → {resp.status_code}", resp.status_code)
+        try:
+            body = resp.json()
+        except ValueError:
+            raise ApiError(f"{where} → invalid json", resp.status_code) from None
+        want = handle.lower()
+        for user in (body.get("data") or []) if isinstance(body, dict) else []:
+            uid = user.get("id") if isinstance(user, dict) else None
+            if uid and str(user.get("username", "")).lower() == want:
+                return str(uid)
+        raise XUserNotFound(handle)
 
     def build_item(self, tweet: dict, includes: dict, target: ScrapeTarget) -> CollectedItem:
         """무엇: 트윗 1건 → raw_item. content 는 원문 그대로(긴 글은 note_tweet.text).

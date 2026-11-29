@@ -17,6 +17,9 @@ from src.models import ScrapeJob
 from src.utils.time import KST, now_kst
 
 COST_PER_READ_USD = 0.005     # 읽기 1건당 (X pay-per-use)
+# users/by 핸들→id 조회 1명당 (관리 화면 X 계정 추가). 알려진 한계: 이 비용은 scrape_job.total_count 에
+# 안 잡혀 month_reads·월 예산 합계에서 빠진다 → 하루 조회 횟수 상한(X_LOOKUP_DAILY_LIMIT)으로만 묶음
+LOOKUP_COST_USD = 0.01
 
 
 class XBudgetNotSet(Exception):

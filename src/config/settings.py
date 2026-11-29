@@ -42,6 +42,8 @@ class Settings(BaseSettings):
     PUBLIC_READ: bool = False        # true 면 비로그인도 GET(화이트리스트 응답)만 허용. 쓰기는 항상 로그인+CSRF+역할
     COOKIE_SECURE: bool = False      # HTTPS(Tailscale Funnel) 뒤에서는 true → 쿠키가 http 로 안 나감
     SESSION_TTL_HOURS: int = 12      # 로그인 세션 만료
+    X_MAX_ACTIVE_ACCOUNTS: int = 30  # 화면에서 추가·재개할 때 active X 계정 상한 (paused·broken 은 안 셈)
+    X_LOOKUP_DAILY_LIMIT: int = 10   # X users/by 조회(유료 $0.01/명) 하루(KST) 최대 횟수. 메모리 카운터라 재시작하면 초기화
 
     @property
     def is_prod(self) -> bool:

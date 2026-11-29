@@ -6,6 +6,7 @@ import asyncio
 import json
 import traceback
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 
 import httpx
@@ -13,7 +14,7 @@ import pytest
 from pydantic import SecretStr
 
 from src.collectors import base_api_collector
-from src.collectors.api.x import XBudgetNotSet, XCollector
+from src.collectors.api.x import XBudgetNotSet, XCollector, XUserNotFound
 from src.collectors.base_api_collector import ApiError
 from src.collectors.registry import build_collector
 from src.collectors.scraping.base_scraper import LayoutChanged
@@ -243,3 +244,85 @@ def test_token_not_in_logs(caplog, tweets_json):
     # (모듈 하나만 import 한 깨끗한 프로세스 확인은 test_log_secrets.py)
     assert "retry" in caplog.text and "예상 비용" in caplog.text
     assert FAKE_TOKEN not in caplog.text
+
+
+# ---------- users/by 핸들 → user_id 조회 (관리 화면 X 계정 추가용) ----------
+# 픽스처 x_users_by.json: 11/29 실응답에서 id·username 만 옮김. name 등 다른 필드와 errors 형태는 확인 안 됨.
+# 없는 핸들 응답(data 없음 / errors 있음)의 실제 모양은 확인 안 됨 → 아래 두 경우 모두 '못 찾음'으로 처리하는지만 본다.
+USERS_BY = {u["username"]: u["id"] for u in json.loads(
+    (Path(__file__).parent / "fixtures" / "x_users_by.json").read_text(encoding="utf-8"))["data"]}
+
+
+def _users_by_handler(req: httpx.Request) -> httpx.Response:
+    """실응답에서 옮긴 4명 중 요청한 username 만 돌려줌 (X 는 대소문자 무시)."""
+    want = req.url.params["usernames"].lower()
+    data = [{"id": i, "username": u} for u, i in USERS_BY.items() if u.lower() == want]
+    return httpx.Response(200, json={"data": data} if data else {})
+
+
+def _lookup(handler, handle):
+    seen: list[httpx.Request] = []
+
+    def wrapped(req):
+        seen.append(req)
+        return handler(req)
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(wrapped)) as client:
+            try:
+                return await XCollector(_source(), client=client).lookup_user(handle)
+            except Exception as exc:   # noqa: BLE001
+                return exc
+    return asyncio.run(run()), seen
+
+
+@pytest.mark.parametrize("handle,user_id", [
+    ("ANIPLUSTV", "361721100"), ("daewonmedia_tv", "1600404621230428160"),
+    ("mcastle_kr", "1398096844660506624"), ("Laftel_net", "2673587690"),
+])
+def test_lookup_user_real_pairs(handle, user_id):
+    out, seen = _lookup(_users_by_handler, handle)
+    assert out == user_id
+    assert len(seen) == 1
+    req = seen[0]
+    assert req.url.path == "/2/users/by" and req.url.params["usernames"] == handle
+    assert req.headers["authorization"] == f"Bearer {FAKE_TOKEN}"
+    assert FAKE_TOKEN not in str(req.url)                     # 토큰은 헤더로만
+
+
+def test_lookup_user_case_insensitive():
+    out, _ = _lookup(_users_by_handler, "aniplustv")
+    assert out == "361721100"
+
+
+@pytest.mark.parametrize("body", [
+    {},                                                          # data 없음 (실제 모양 확인 안 됨)
+    {"errors": [{"title": "Not Found Error", "value": "nobody_here"}]},   # errors 만 (실제 모양 확인 안 됨)
+    {"data": [{"id": "1", "username": "someone_else"}]},         # 다른 사람만 옴
+    {"data": [{"username": "nobody_here"}]},                     # id 없음
+])
+def test_lookup_user_not_found(body):
+    out, seen = _lookup(lambda req: httpx.Response(200, json=body), "nobody_here")
+    assert isinstance(out, XUserNotFound) and len(seen) == 1
+
+
+@pytest.mark.parametrize("status", [500, 503, 429, 401, 403])
+def test_lookup_user_http_error_single_attempt(status):
+    """조회 1번 = 과금 1번 → 재시도하지 않는다 (base get 은 429·5xx 를 재시도함)."""
+    out, seen = _lookup(lambda req: httpx.Response(status), "ANIPLUSTV")
+    assert isinstance(out, ApiError) and out.status == status
+    assert len(seen) == 1
+    assert FAKE_TOKEN not in str(out)
+
+
+def test_lookup_user_timeout_is_api_error_single_attempt():
+    def boom(req):
+        raise httpx.ReadTimeout("timed out", request=req)
+    out, seen = _lookup(boom, "ANIPLUSTV")
+    assert isinstance(out, ApiError) and out.status is None and len(seen) == 1
+
+
+def test_lookup_user_without_token_makes_no_request(monkeypatch):
+    monkeypatch.setattr(settings, "X_BEARER_TOKEN", None)
+    out, seen = _lookup(_users_by_handler, "ANIPLUSTV")
+    assert isinstance(out, RuntimeError) and seen == []

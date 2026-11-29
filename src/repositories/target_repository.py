@@ -32,6 +32,11 @@ async def list_(
     return await paginate(session, stmt, page)
 
 
+def is_collectable(target: ScrapeTarget | None) -> bool:
+    """지금 수집해도 되는 대상인가 — list_collectable 과 같은 기준 (검증됨 + active). None(삭제됨) 은 False."""
+    return target is not None and target.is_verified is True and target.status == TargetStatus.ACTIVE
+
+
 async def list_collectable(session: AsyncSession, source_id: int) -> list[ScrapeTarget]:
     """스케줄러가 쓰는 '지금 수집해도 되는 대상'."""
     stmt = select(ScrapeTarget).where(
