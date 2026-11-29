@@ -4,16 +4,20 @@
 응답은 아래 to_* 함수가 필드를 하나씩 골라 만든다 → 모델에 컬럼이 늘어도 자동으로 새어 나가지 않음.
 """
 from datetime import UTC, datetime
+from typing import Literal
 
 from fastapi import APIRouter, HTTPException, Query, status
 
-from src.admin.deps import ReaderDep, StoreDep
+from src.admin.deps import LoggedInDep, ReaderDep, StoreDep
 from src.admin.paths import API_PREFIX
 from src.admin.schemas import (
-    AdminDashboardOut, AdminSourceOut, AdminTargetList, AdminTargetOut, ErrorTypeCount, Page,
-    PublicDashboardOut, PublicJobOut, PublicSourceOut, PublicTargetList, PublicTargetOut, SourceCount,
+    AdminDashboardOut, AdminSourceCard, AdminSourceOut, AdminSourcesDashboard, AdminTargetList, AdminTargetOut,
+    AdminXAccount, AdminXDashboard, ErrorTypeCount, Page, PreviewItem, PublicDashboardOut, PublicJobOut,
+    PublicSourceCard, PublicSourceOut, PublicSourcesDashboard, PublicTargetList, PublicTargetOut, PublicXAccount,
+    PublicXDashboard, SourceCount,
 )
 from src.api.deps import PageDep
+from src.services import x_budget
 
 router = APIRouter(prefix=API_PREFIX, tags=["admin:read"])
 
@@ -81,8 +85,10 @@ async def sources(viewer: ReaderDep, store: StoreDep) -> list[PublicSourceOut] |
 @router.get("/targets", response_model=None)
 async def targets(
     viewer: ReaderDep, store: StoreDep, page: PageDep, source_id: int | None = Query(None, alias="sourceId"),
+    target_type: Literal["x_account", "keyword"] | None = Query(None, alias="type"),
 ) -> PublicTargetList | AdminTargetList:
-    rows, total = await store.targets(page, source_id)
+    """type 필터는 읽기 전용. keyword 의 내용(value)은 비로그인에게 기존 규칙대로 안 나감 (handle=None)."""
+    rows, total = await store.targets(page, source_id, target_type)
     meta = Page(page=page.page, limit=page.limit, total=total)
     if viewer is None:
         return PublicTargetList(data=[to_public_target(t, n) for t, n in rows], meta=meta)
@@ -95,3 +101,124 @@ async def target_detail(target_id: int, viewer: ReaderDep, store: StoreDep) -> P
     if found is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "target not found")
     return to_public_target(*found) if viewer is None else to_admin_target(*found)
+
+
+# ---------------------------------------------------------------- 2단계: X 대시보드 · 소스 카드 · 미리보기
+SOURCE_CARD_NAMES = ("kopis", "anissia", "tmdb")   # 화면의 소스 카드 순서
+BUDGET_WARN_PCT = 80.0
+X_PREVIEW_CHARS = 80                               # X 원문은 앞 80자만
+
+
+def budget_summary(budget: float | None, month_reads: int) -> dict:
+    """이번 달 추정 사용액 vs 예산. 추정액 = x_budget.spent_usd (컬렉터 차단과 같은 계산).
+    over 기준도 컬렉터 check() 와 같음: 추정액 ≥ 예산 → 수집 차단 중."""
+    spent = x_budget.spent_usd(month_reads)
+    if budget is None:
+        return {"est_spent_usd": round(spent, 4), "budget_used_pct": None, "budget_state": "unset"}
+    pct = round(spent / budget * 100, 1)
+    state = "over" if spent >= budget else "warn" if pct >= BUDGET_WARN_PCT else "ok"
+    return {"est_spent_usd": round(spent, 4), "budget_used_pct": pct, "budget_state": state}   # 반올림은 표시용만
+
+
+def account_state(status_: str, is_verified: bool, last_run_status: str | None) -> str:
+    """화면 상태 칩. 사람이 멈춘 것(paused)이 먼저 → 그다음 오류(broken·마지막 잡 실패) → 검증 대기 → 수집 중."""
+    if status_ == "paused":
+        return "paused"
+    if status_ == "broken" or last_run_status == "failed":
+        return "error"
+    if not is_verified:
+        return "pending"
+    return "collecting"
+
+
+def _job_time(job) -> datetime | None:
+    return job.finished_at or job.started_at or job.created_at
+
+
+def to_x_account(t, stats, job, error, *, admin: bool) -> PublicXAccount | AdminXAccount:
+    reads, collected = stats or (0, 0)
+    last_status = job.status if job else None
+    common = dict(
+        id=t.id, handle=t.value, state=account_state(t.status, t.is_verified, last_status), status=t.status,
+        is_verified=t.is_verified, last_crawled_at=t.last_crawled_at,
+        last_run_at=_job_time(job) if job else None, last_run_status=last_status,
+        month_reads=reads, month_collected=collected, est_cost_usd=round(x_budget.spent_usd(reads), 4),
+    )
+    if not admin:
+        return PublicXAccount(**common)
+    err_type, err_at = error or (None, None)
+    return AdminXAccount(**common, last_error_type=err_type, last_error_at=err_at)
+
+
+@router.get("/dashboard/x", response_model=None)
+async def dashboard_x(viewer: ReaderDep, store: StoreDep) -> dict:
+    """X 현황: 이번 달 추정 사용액·예산 + 계정별 건수. 계정 추가 조회 비용(lookup)은 추정액에 안 들어감."""
+    admin = viewer is not None
+    source = await store.source_by_name("x")
+    accounts, reads, budget = [], 0, None
+    if source is not None:
+        budget = x_budget.parse_budget((source.config or {}).get("monthly_budget_usd"))
+        reads = await store.x_month_reads(source.id)
+        stats = await store.x_target_month_stats(source.id)
+        jobs = await store.last_job_by_target(source.id)
+        errors = await store.last_error_by_target(source.id) if admin else {}
+        accounts = [to_x_account(t, stats.get(t.id), jobs.get(t.id), errors.get(t.id), admin=admin)
+                    for t in await store.x_accounts(source.id)]
+    common = dict(
+        month=x_budget.month_start().strftime("%Y-%m"), month_reads=reads, monthly_budget_usd=budget,
+        cost_per_read_usd=x_budget.COST_PER_READ_USD, lookup_cost_usd=x_budget.LOOKUP_COST_USD,
+        lookup_cost_included=False, **budget_summary(budget, reads),
+    )
+    out = AdminXDashboard(**common, accounts=accounts) if admin else PublicXDashboard(**common, accounts=accounts)
+    return {"data": out}
+
+
+@router.get("/dashboard/sources", response_model=None)
+async def dashboard_sources(viewer: ReaderDep, store: StoreDep) -> dict:
+    started = await store.first_job_at() or PROCESS_STARTED_AT
+    rows = {r[0].name: r for r in await store.source_summaries(SOURCE_CARD_NAMES)}
+    cards = []
+    for name in SOURCE_CARD_NAMES:
+        if name not in rows:
+            continue
+        src, last, success, count, errors = rows[name]
+        common = dict(name=src.name, enabled=src.enabled, last_job_status=last.status if last else None,
+                      last_run_at=_job_time(last) if last else None, last_success_at=success, collected_count=count)
+        cards.append(PublicSourceCard(**common) if viewer is None
+                     else AdminSourceCard(**common, unresolved_scrape_errors=errors))
+    out = (PublicSourcesDashboard(started_at=started, sources=cards) if viewer is None
+           else AdminSourcesDashboard(started_at=started, sources=cards))
+    return {"data": out}
+
+
+def _clip(text: str | None, n: int) -> str | None:
+    if text is None:
+        return None
+    return text if len(text) <= n else text[:n] + "…"
+
+
+def to_preview(raw, processed, source_name: str) -> PreviewItem:
+    """X 는 원문 앞 80자만 (가공 제목도 원문 첫 줄이라 쓰지 않음), 원문에서 뽑은 일정·장소도 안 보냄."""
+    ev = (processed.event_data or {}) if processed is not None else {}
+    if source_name == "x":
+        title, start_at, venue = _clip(raw.content or raw.title, X_PREVIEW_CHARS), None, None
+    else:
+        title = _clip((processed.title if processed is not None else None) or raw.title, 200)
+        start_at, venue = ev.get("start_at"), ev.get("venue")
+    return PreviewItem(
+        raw_item_id=raw.id, title=title, category=processed.category if processed is not None else None,
+        start_at=start_at if isinstance(start_at, str) else None, venue=venue if isinstance(venue, str) else None,
+        status=processed.status if processed is not None else None, collected_at=raw.collected_at,
+    )
+
+
+@router.get("/sources/{id}/preview", response_model=None)
+async def source_preview(
+    id: int, _: LoggedInDep, store: StoreDep,  # noqa: A002 — 문서 경로 변수 {id}
+    limit: int = Query(5, ge=1, le=10),
+) -> dict:
+    """로그인 전용 수집 미리보기: 최근 raw_item + 가공 결과 일부 필드."""
+    source = await store.source(id)
+    if source is None:
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "source not found")
+    return {"data": [to_preview(raw, proc, source.name) for raw, proc in await store.preview(id, limit)]}

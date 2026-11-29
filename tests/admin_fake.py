@@ -105,9 +105,10 @@ class FakeReadStore(FakeStore):
         self._check()
         return self.errors
 
-    async def targets(self, page, source_id):
+    async def targets(self, page, source_id, target_type=None):
         self._check()
-        rows = [r for r in self.target_rows if source_id is None or r[0].source_id == source_id]
+        rows = [r for r in self.target_rows if (source_id is None or r[0].source_id == source_id)
+                and (target_type is None or r[0].target_type == target_type)]
         return rows[page.offset: page.offset + page.limit], len(rows)
 
     async def target(self, target_id):
@@ -125,3 +126,107 @@ class FakeReadStore(FakeStore):
 
     async def mark_verified(self, target, *, user_id, at):
         target.is_verified, target.verified_by, target.verified_at = True, user_id, at
+
+
+# --- 2단계 읽기 (X 대시보드 · 소스 카드 · 미리보기) ---
+# 기존 FakeReadStore 데이터는 그대로 두고 (기존 테스트가 행 순서에 기댐) 하위 클래스에만 추가한다.
+T_OLD = datetime(2026, 11, 20, 9, 0, tzinfo=UTC)
+X_LONG = "가" * 79 + "나" + f"다 이 뒤는 화면에 나가면 안 됨 {LEAK} https://t.co/x"   # 81번째 글자부터 금지 내용
+
+
+def _x_target(id_, value, *, status="active", verified=True, ttype="x_account", crawled=T0):
+    t = _target(id_, 1, ttype, value)
+    t.status, t.is_verified, t.last_crawled_at = status, verified, crawled
+    t.verified_by, t.verified_at = (99, T0) if verified else (None, None)
+    return t
+
+
+def _last_job(status, at):
+    return SimpleNamespace(status=status, started_at=at, finished_at=at, created_at=at,
+                           error_message=f"Traceback {LEAK} key=sk-{LEAK}", target=f"https://{LEAK}")
+
+
+def _raw(id_, source_id, *, title, content):
+    return SimpleNamespace(id=id_, source_id=source_id, title=title, content=content,
+                           url=f"https://internal.example/{LEAK}", raw_data={"secret": LEAK},
+                           images=[f"https://{LEAK}"], author=f"author-{LEAK}", collected_at=T0)
+
+
+def _processed(category, title, *, start_at=None, venue=None, status="pending"):
+    return SimpleNamespace(category=category, title=title, status=status, keywords=[LEAK],
+                           reject_reason=LEAK, summary=LEAK,
+                           event_data={"start_at": start_at, "venue": venue, "source_url": f"https://{LEAK}"})
+
+
+class FakeDashboardStore(FakeReadStore):
+    """X 계정 4개(미검증·일시정지·오류·수집 중) + 키워드 1개 + 소스 카드 + 미리보기."""
+
+    def __init__(self, *, x_budget=5, with_x=True):
+        super().__init__()
+        x = self.source_by_id[1]
+        x.config = {**x.config, "monthly_budget_usd": x_budget}
+        kopis, anissia, tmdb = _source(3, "kopis"), _source(4, "anissia"), _source(5, "tmdb")
+        self.source_by_id.update({3: kopis, 4: anissia, 5: tmdb})
+        if not with_x:
+            del self.source_by_id[1]
+        self.target_rows = [
+            (_x_target(11, "pending_acc", verified=False, crawled=None), "x"),
+            (_x_target(12, "paused_acc", status="paused"), "x"),
+            (_x_target(13, "broken_acc"), "x"),
+            (_x_target(14, "ANIPLUSTV"), "x"),
+            (_x_target(15, f"팝업 {LEAK}", ttype="keyword"), "x"),
+            (_target(2, 2, "board", f"https://www.animate-onlineshop.co.kr/board?{LEAK}"), "animate"),
+        ]
+        self.month_reads_total = 340                       # x_budget.month_reads 자리 (소스 전체)
+        self.month_stats = {12: (40, 4), 13: (100, 0), 14: (200, 30), 15: (999, 9)}   # (읽음, 새로 수집)
+        self.last_jobs = {12: _last_job("failed", T0), 13: _last_job("failed", T0), 14: _last_job("completed", T0),
+                          15: _last_job("completed", T0)}
+        self.last_errors = {13: ("http_429", T0), 12: ("parse_error", T_OLD)}
+        self.summaries = [
+            (kopis, _last_job("completed", T0), T0, 120, 0),
+            (anissia, _last_job("failed", T0), T_OLD, 139, 2),
+            (tmdb, None, None, 0, 0),
+        ]
+        self.previews = {
+            1: [(_raw(101, 1, title=X_LONG.split()[0], content=X_LONG), None),
+                (_raw(102, 1, title="짧은 글", content="짧은 글"), _processed("popup", "짧은 글"))],
+            3: [(_raw(201, 3, title="내한 공연", content=f"{LEAK} 본문"),
+                 _processed("concert", "내한 공연", start_at="2026-12-01T19:00:00+09:00", venue="KSPO DOME"))] * 7,
+            5: [(_raw(301, 5, title="장송의 프리렌", content=None), None)],
+        }
+
+    async def source_by_name(self, name):
+        self._check()
+        return next((s for s in self.source_by_id.values() if s.name == name), None)
+
+    async def source(self, source_id):
+        self._check()
+        return self.source_by_id.get(source_id)
+
+    async def x_accounts(self, source_id):
+        self._check()
+        return [t for t, _ in self.target_rows if t.source_id == source_id and t.target_type == "x_account"]
+
+    async def x_month_reads(self, source_id):
+        self._check()
+        return self.month_reads_total
+
+    async def x_target_month_stats(self, source_id):
+        self._check()
+        return self.month_stats
+
+    async def last_job_by_target(self, source_id):
+        self._check()
+        return self.last_jobs
+
+    async def last_error_by_target(self, source_id):
+        self._check()
+        return self.last_errors
+
+    async def source_summaries(self, names):
+        self._check()
+        return [row for row in self.summaries if row[0].name in names]
+
+    async def preview(self, source_id, limit):
+        self._check()
+        return self.previews.get(source_id, [])[:limit]

@@ -1,6 +1,7 @@
 """/status/api/* 권한 의존성. 읽기·쓰기 검사는 전부 여기서 → 라우터에서 빠뜨릴 수 없게 한 곳에 모음.
 
 - require_reader : 로그인 사용자, 또는 PUBLIC_READ=true 일 때 비로그인 GET 만. 그 외 401
+- require_login  : 로그인 사용자만 (PUBLIC_READ 와 무관). 수집 미리보기
 - require_editor / require_admin : 세션(401) → CSRF 헤더(403) → 역할(403) 순서. PUBLIC_READ 와 무관
 """
 import hmac
@@ -64,6 +65,13 @@ async def require_reader(request: Request, principal: PrincipalDep) -> Principal
     raise HTTPException(status.HTTP_401_UNAUTHORIZED, "login required")
 
 
+async def require_login(principal: PrincipalDep) -> Principal:
+    """로그인 전용 읽기 (수집 미리보기 등). PUBLIC_READ=true 여도 비로그인은 401. GET 이라 CSRF 는 안 봄."""
+    if principal is None:
+        raise HTTPException(status.HTTP_401_UNAUTHORIZED, "login required")
+    return principal
+
+
 def require_role(min_role: str):
     async def dep(
         principal: PrincipalDep,
@@ -81,5 +89,6 @@ def require_role(min_role: str):
 
 
 ReaderDep = Annotated[Principal | None, Depends(require_reader)]
+LoggedInDep = Annotated[Principal, Depends(require_login)]
 EditorDep = Annotated[Principal, Depends(require_role("editor"))]
 AdminDep = Annotated[Principal, Depends(require_role("admin"))]

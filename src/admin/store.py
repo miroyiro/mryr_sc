@@ -8,8 +8,11 @@ from datetime import datetime
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from src.models import AdminSession, AdminUser, RawItem, ScrapeError, ScrapeJob, ScrapeSource, ScrapeTarget
+from src.models import (
+    AdminSession, AdminUser, ProcessedItem, RawItem, ScrapeError, ScrapeJob, ScrapeSource, ScrapeTarget,
+)
 from src.schemas.common import PageParams
+from src.services import x_budget
 
 
 class AdminStore:
@@ -94,10 +97,13 @@ class AdminStore:
         )
         return [(r[0], int(r[1])) for r in await self.db.execute(stmt)]
 
-    async def targets(self, page: PageParams, source_id: int | None) -> tuple[list[tuple[ScrapeTarget, str]], int]:
+    async def targets(self, page: PageParams, source_id: int | None,
+                      target_type: str | None = None) -> tuple[list[tuple[ScrapeTarget, str]], int]:
         base = select(ScrapeTarget, ScrapeSource.name).join(ScrapeSource, ScrapeSource.id == ScrapeTarget.source_id)
         if source_id is not None:
             base = base.where(ScrapeTarget.source_id == source_id)
+        if target_type is not None:
+            base = base.where(ScrapeTarget.target_type == target_type)
         total = await self.db.scalar(select(func.count()).select_from(base.subquery()))
         rows = await self.db.execute(base.order_by(ScrapeTarget.id.desc()).offset(page.offset).limit(page.limit))
         return [(r[0], r[1]) for r in rows], int(total or 0)
@@ -129,3 +135,75 @@ class AdminStore:
         )
         row = (await self.db.execute(stmt)).first()
         return (row[0], row[1]) if row else None
+
+    # --- 2단계 읽기: X 대시보드 · 소스 카드 · 미리보기 (모델·값만 돌려주고, 내보낼 필드는 read_router 가 고름) ---
+    async def source(self, source_id: int) -> ScrapeSource | None:
+        return await self.db.get(ScrapeSource, source_id)
+
+    async def source_by_name(self, name: str) -> ScrapeSource | None:
+        return await self.db.scalar(select(ScrapeSource).where(ScrapeSource.name == name))
+
+    async def x_accounts(self, source_id: int) -> list[ScrapeTarget]:
+        stmt = (select(ScrapeTarget)
+                .where(ScrapeTarget.source_id == source_id, ScrapeTarget.target_type == "x_account")
+                .order_by(ScrapeTarget.id))
+        return list((await self.db.scalars(stmt)).all())
+
+    async def x_month_reads(self, source_id: int) -> int:
+        """이번 달(KST) X 소스 전체 읽은 수 — 컬렉터 예산 차단과 같은 함수 (x_budget.month_reads)."""
+        return await x_budget.month_reads(self.db, source_id)
+
+    async def x_target_month_stats(self, source_id: int) -> dict[int, tuple[int, int]]:
+        """target_id → (이번 달 읽은 수, 새로 수집한 수). 월 경계는 x_budget.month_start (KST 1일 0시)."""
+        stmt = (
+            select(ScrapeJob.target_id, func.coalesce(func.sum(ScrapeJob.total_count), 0),
+                   func.coalesce(func.sum(ScrapeJob.collected_count), 0))
+            .where(ScrapeJob.source_id == source_id, ScrapeJob.target_id.is_not(None),
+                   ScrapeJob.created_at >= x_budget.month_start())
+            .group_by(ScrapeJob.target_id)
+        )
+        return {r[0]: (int(r[1]), int(r[2])) for r in await self.db.execute(stmt)}
+
+    async def last_job_by_target(self, source_id: int) -> dict[int, ScrapeJob]:
+        """target_id → 그 대상의 가장 최근 scrape_job (성공·실패 무관)."""
+        latest = (select(func.max(ScrapeJob.id))
+                  .where(ScrapeJob.source_id == source_id, ScrapeJob.target_id.is_not(None))
+                  .group_by(ScrapeJob.target_id))
+        jobs = await self.db.scalars(select(ScrapeJob).where(ScrapeJob.id.in_(latest)))
+        return {j.target_id: j for j in jobs}
+
+    async def last_error_by_target(self, source_id: int) -> dict[int, tuple[str, datetime]]:
+        """target_id → (가장 최근 미해결 수집 오류의 type, created_at). message·stack 은 읽지도 않음."""
+        joined = (ScrapeError.job_type == "scrape") & (ScrapeJob.id == ScrapeError.job_id)
+        cond = (ScrapeJob.source_id == source_id, ScrapeJob.target_id.is_not(None), ScrapeError.status == "unresolved")
+        latest = (select(func.max(ScrapeError.id)).select_from(ScrapeError).join(ScrapeJob, joined)
+                  .where(*cond).group_by(ScrapeJob.target_id))
+        stmt = (select(ScrapeJob.target_id, ScrapeError.type, ScrapeError.created_at)
+                .select_from(ScrapeError).join(ScrapeJob, joined).where(ScrapeError.id.in_(latest)))
+        return {r[0]: (r[1], r[2]) for r in await self.db.execute(stmt)}
+
+    async def source_summaries(
+        self, names: tuple[str, ...],
+    ) -> list[tuple[ScrapeSource, ScrapeJob | None, datetime | None, int, int]]:
+        """소스 카드: (소스, 최신 잡, 마지막 성공 시각, raw_item 건수, 미해결 수집 오류 수). 없는 이름은 빠짐."""
+        out = []
+        for src in await self.db.scalars(select(ScrapeSource).where(ScrapeSource.name.in_(names))):
+            last = await self.db.scalar(select(ScrapeJob).where(ScrapeJob.source_id == src.id)
+                                        .order_by(ScrapeJob.id.desc()).limit(1))
+            success = await self.db.scalar(select(func.max(ScrapeJob.finished_at))
+                                           .where(ScrapeJob.source_id == src.id, ScrapeJob.status == "completed"))
+            count = await self.db.scalar(select(func.count(RawItem.id)).where(RawItem.source_id == src.id))
+            errors = await self.db.scalar(
+                select(func.count(ScrapeError.id)).select_from(ScrapeError)
+                .join(ScrapeJob, (ScrapeError.job_type == "scrape") & (ScrapeJob.id == ScrapeError.job_id))
+                .where(ScrapeJob.source_id == src.id, ScrapeError.status == "unresolved"))
+            out.append((src, last, success, int(count or 0), int(errors or 0)))
+        return out
+
+    async def preview(self, source_id: int, limit: int) -> list[tuple[RawItem, ProcessedItem | None]]:
+        """최근 raw_item + 가공 결과(없으면 None). 원문을 읽긴 하지만 내보낼 필드는 read_router 가 고름."""
+        stmt = (select(RawItem, ProcessedItem)
+                .outerjoin(ProcessedItem, ProcessedItem.raw_item_id == RawItem.id)
+                .where(RawItem.source_id == source_id)
+                .order_by(RawItem.id.desc()).limit(limit))
+        return [(r[0], r[1]) for r in await self.db.execute(stmt)]

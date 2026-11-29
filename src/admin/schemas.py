@@ -95,3 +95,75 @@ class PublicTargetList(BaseModel):
 class AdminTargetList(BaseModel):
     data: list[AdminTargetOut]
     meta: Page
+
+
+# --- 2단계: X 대시보드 · 소스 카드 · 미리보기. 라우터가 {"data": <이 객체>} 로 감싸 응답 ---
+# Public/Admin 은 클래스를 나눔: pydantic 은 선언된 타입으로 직렬화 → 합집합 필드면 Admin 필드가 빠질 수 있음
+class PublicXAccount(BaseModel):
+    """비로그인 공개: 핸들·상태·건수·추정 비용. x_user_id·메모·verify 기록·오류 내용은 없음."""
+    id: int
+    handle: str
+    state: str                          # collecting | paused | pending | error (account_state)
+    status: str                         # scrape_target.status 그대로 (active | paused | broken)
+    is_verified: bool
+    last_crawled_at: datetime | None    # 마지막 '성공' 수집 (scrape_target.last_crawled_at)
+    last_run_at: datetime | None        # 마지막 실행 (이 계정의 최신 scrape_job, 성공·실패 무관)
+    last_run_status: str | None         # 그 잡의 status
+    month_reads: int                    # 이번 달(KST) 읽은 글 수 (scrape_job.total_count 합)
+    month_collected: int                # 이번 달 새로 저장한 글 수 (collected_count 합)
+    est_cost_usd: float                 # month_reads × 0.005 (추정)
+
+
+class AdminXAccount(PublicXAccount):
+    last_error_type: str | None         # 미해결 수집 오류 유형만 (message·stack 원문 X)
+    last_error_at: datetime | None
+
+
+class PublicXDashboard(BaseModel):
+    month: str                          # 'YYYY-MM' (KST)
+    month_reads: int                    # X 소스 전체 = x_budget.month_reads
+    est_spent_usd: float                # = x_budget.spent_usd(month_reads). '추정'
+    monthly_budget_usd: float | None    # 이 엔드포인트만 공개 허용 (비용 공개 결정). 미설정이면 None
+    budget_used_pct: float | None
+    budget_state: str                   # unset | ok | warn(≥80%) | over(≥100%, 수집 차단)
+    cost_per_read_usd: float
+    lookup_cost_usd: float              # 계정 추가 때 users/by 조회 1명당 비용
+    lookup_cost_included: bool          # False: 위 조회 비용은 est_spent_usd 에 안 들어감
+    accounts: list[PublicXAccount]
+
+
+class AdminXDashboard(PublicXDashboard):
+    accounts: list[AdminXAccount]
+
+
+class PublicSourceCard(BaseModel):
+    name: str
+    enabled: bool
+    last_job_status: str | None
+    last_run_at: datetime | None        # 최신 scrape_job 시각 (성공·실패 무관)
+    last_success_at: datetime | None    # completed 잡의 최신 finished_at
+    collected_count: int                # raw_item 건수
+
+
+class AdminSourceCard(PublicSourceCard):
+    unresolved_scrape_errors: int       # 미해결 수집(scrape) 오류 건수만 (가공 오류 X)
+
+
+class PublicSourcesDashboard(BaseModel):
+    started_at: datetime                # 가동 시작 (첫 scrape_job.created_at, 없으면 프로세스 시작)
+    sources: list[PublicSourceCard]
+
+
+class AdminSourcesDashboard(PublicSourcesDashboard):
+    sources: list[AdminSourceCard]
+
+
+class PreviewItem(BaseModel):
+    """로그인 전용. 원문 content·url·raw_data·event_data 통째는 없음. X 는 title = 원문 앞 80자."""
+    raw_item_id: int
+    title: str | None
+    category: str | None
+    start_at: str | None
+    venue: str | None
+    status: str | None
+    collected_at: datetime | None
