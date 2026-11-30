@@ -108,10 +108,9 @@ def test_budget_rule():
         assert not budget_is_set(cfg)
 
 
-# --- 범위 밖 쓰기는 없음 ---
+# --- 범위 밖 쓰기는 없음 (POST /targets · PATCH /targets/{id} 는 3단계에서 생김 → test_admin_x_write.py) ---
 @pytest.mark.parametrize("method,path", [
-    ("POST", "/status/api/targets"), ("DELETE", "/status/api/targets/1"),
-    ("PATCH", "/status/api/targets/1"), ("PATCH", "/status/api/sources/1"),
+    ("DELETE", "/status/api/targets/1"), ("PATCH", "/status/api/sources/1"),
 ])
 def test_out_of_scope_writes_do_not_exist(client, method, path):
     h = as_user(client, "boss")

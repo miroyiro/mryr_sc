@@ -230,3 +230,46 @@ class FakeDashboardStore(FakeReadStore):
     async def preview(self, source_id, limit):
         self._check()
         return self.previews.get(source_id, [])[:limit]
+
+
+# --- 3단계 쓰기 (X 계정 추가 · 일시정지/재개) ---
+class FakeWriteStore(FakeDashboardStore):
+    """FakeDashboardStore + 쓰기. uq_target(source_id, value) 는 대소문자 구분 → 정확히 같은 값만 DB 오류 흉내."""
+
+    def __init__(self, **kw):
+        super().__init__(**kw)
+        self.created: list[SimpleNamespace] = []
+        self.force_db_duplicate = False      # 앱 검사를 통과했는데 DB 유니크에 걸린 경우(경합) 흉내
+
+    def add_x_accounts(self, n, *, status="active", prefix="acc"):
+        start = max(t.id for t, _ in self.target_rows) + 1
+        for i in range(n):
+            self.target_rows.append((_x_target(start + i, f"{prefix}{i}", status=status), "x"))
+
+    async def find_x_account_ci(self, source_id, handle):
+        self._check()
+        want = handle.lower()
+        return next((t for t, _ in self.target_rows if t.source_id == source_id and t.target_type == "x_account"
+                     and t.value.lstrip("@").lower() == want), None)
+
+    async def active_x_account_count(self, source_id):
+        self._check()
+        return sum(1 for t, _ in self.target_rows if t.source_id == source_id
+                   and t.target_type == "x_account" and t.status == "active")
+
+    async def create_x_account(self, source_id, handle, x_user_id):
+        from src.admin.store import DuplicateTarget
+        self._check()
+        if self.force_db_duplicate or any(t.source_id == source_id and t.value == handle for t, _ in self.target_rows):
+            raise DuplicateTarget(handle)
+        t = SimpleNamespace(
+            id=max(t.id for t, _ in self.target_rows) + 1, source_id=source_id, target_type="x_account",
+            value=handle, x_user_id=x_user_id, is_verified=False, status="active", crawl_interval_sec=3600,
+            last_crawled_at=None, last_seen_external_id=None, admin_note=None, verified_by=None, verified_at=None,
+            created_at=T0, updated_at=T0)
+        self.target_rows.append((t, "x"))
+        self.created.append(t)
+        return t
+
+    async def set_status(self, target, status):
+        target.status = status

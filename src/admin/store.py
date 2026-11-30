@@ -6,6 +6,7 @@
 from datetime import datetime
 
 from sqlalchemy import delete, func, select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models import (
@@ -13,6 +14,10 @@ from src.models import (
 )
 from src.schemas.common import PageParams
 from src.services import x_budget
+
+
+class DuplicateTarget(Exception):
+    """INSERT 가 uq_target(source_id, value) 에 걸림 — 앱 검사 뒤에 같은 값이 먼저 들어온 경우."""
 
 
 class AdminStore:
@@ -207,3 +212,35 @@ class AdminStore:
                 .where(RawItem.source_id == source_id)
                 .order_by(RawItem.id.desc()).limit(limit))
         return [(r[0], r[1]) for r in await self.db.execute(stmt)]
+
+    # --- 3단계 쓰기: X 계정 추가 · 일시정지/재개 ---
+    async def find_x_account_ci(self, source_id: int, handle: str) -> ScrapeTarget | None:
+        """대소문자 무시 + 앞 @ 무시 중복 검사. uq_target 은 대소문자를 구분해서 DB 만으로는 못 막음."""
+        norm = func.lower(func.ltrim(ScrapeTarget.value, "@"))
+        stmt = select(ScrapeTarget).where(ScrapeTarget.source_id == source_id,
+                                          ScrapeTarget.target_type == "x_account", norm == handle.lower()).limit(1)
+        return await self.db.scalar(stmt)
+
+    async def active_x_account_count(self, source_id: int) -> int:
+        """상한 계산용: status='active' 인 x_account (검증 대기 포함, paused·broken 제외)."""
+        stmt = select(func.count(ScrapeTarget.id)).where(
+            ScrapeTarget.source_id == source_id, ScrapeTarget.target_type == "x_account",
+            ScrapeTarget.status == "active")
+        return int(await self.db.scalar(stmt) or 0)
+
+    async def create_x_account(self, source_id: int, handle: str, x_user_id: str) -> ScrapeTarget:
+        """is_verified=False 로 생성 → 기존 verify 흐름으로만 수집 시작. 유니크 위반은 DuplicateTarget."""
+        target = ScrapeTarget(source_id=source_id, target_type="x_account", value=handle, x_user_id=x_user_id,
+                              is_verified=False, status="active")
+        self.db.add(target)
+        try:
+            await self.db.commit()
+        except IntegrityError as exc:
+            await self.db.rollback()
+            raise DuplicateTarget(handle) from exc
+        await self.db.refresh(target)        # created_at(DB 기본값) 다시 읽기
+        return target
+
+    async def set_status(self, target: ScrapeTarget, status: str) -> None:
+        target.status = status
+        await self.db.commit()

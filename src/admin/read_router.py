@@ -17,6 +17,7 @@ from src.admin.schemas import (
     PublicXDashboard, SourceCount,
 )
 from src.api.deps import PageDep
+from src.collectors.api.x import DEFAULT_READ_CAP
 from src.services import x_budget
 
 router = APIRouter(prefix=API_PREFIX, tags=["admin:read"])
@@ -107,6 +108,29 @@ async def target_detail(target_id: int, viewer: ReaderDep, store: StoreDep) -> P
 SOURCE_CARD_NAMES = ("kopis", "anissia", "tmdb")   # 화면의 소스 카드 순서
 BUDGET_WARN_PCT = 80.0
 X_PREVIEW_CHARS = 80                               # X 원문은 앞 80자만
+WORST_CASE_RUNS_PER_MONTH = 30                     # 최악 추정 가정: 계정마다 하루 1회 × 30일
+
+
+def read_cap(cfg: dict | None) -> int:
+    """1회 실행 읽기 상한 — 컬렉터와 같은 값(config.per_run_read_cap, 없으면 DEFAULT_READ_CAP).
+    숫자가 아니거나 0 이하면 기본값으로 (화면 추정용. 컬렉터는 그런 값이면 실행 때 실패함)."""
+    v = (cfg or {}).get("per_run_read_cap", DEFAULT_READ_CAP)
+    try:
+        n = int(v) if not isinstance(v, bool) else 0
+    except (TypeError, ValueError):
+        n = 0
+    return n if n > 0 else DEFAULT_READ_CAP
+
+
+def worst_case(cfg: dict | None, accounts: list) -> dict:
+    """월 최악 추정 = (active + 검증된 x_account 수) × per_run_read_cap × $0.005 × 30.
+    가정: 계정마다 하루 1번 실행, 매번 상한까지 읽음. 실제 스케줄 간격(scrape_schedule)은 반영 안 함 →
+    하루 여러 번 돌면 이보다 커질 수 있음. 실패한 잡·조회 비용(users/by)도 빠짐. 계정 추가 확인창의 '예산 대비 최악 추정' 용."""
+    cap = read_cap(cfg)
+    running = sum(1 for t in accounts if t.status == "active" and t.is_verified)
+    per_account = x_budget.spent_usd(cap * WORST_CASE_RUNS_PER_MONTH)
+    return {"worst_case_month_usd": round(running * per_account, 4),
+            "worst_case_per_account_usd": round(per_account, 4)}
 
 
 def budget_summary(budget: float | None, month_reads: int) -> dict:
@@ -155,19 +179,20 @@ async def dashboard_x(viewer: ReaderDep, store: StoreDep) -> dict:
     """X 현황: 이번 달 추정 사용액·예산 + 계정별 건수. 계정 추가 조회 비용(lookup)은 추정액에 안 들어감."""
     admin = viewer is not None
     source = await store.source_by_name("x")
-    accounts, reads, budget = [], 0, None
+    accounts, reads, budget, targets = [], 0, None, []
     if source is not None:
         budget = x_budget.parse_budget((source.config or {}).get("monthly_budget_usd"))
         reads = await store.x_month_reads(source.id)
         stats = await store.x_target_month_stats(source.id)
         jobs = await store.last_job_by_target(source.id)
         errors = await store.last_error_by_target(source.id) if admin else {}
-        accounts = [to_x_account(t, stats.get(t.id), jobs.get(t.id), errors.get(t.id), admin=admin)
-                    for t in await store.x_accounts(source.id)]
+        targets = await store.x_accounts(source.id)
+        accounts = [to_x_account(t, stats.get(t.id), jobs.get(t.id), errors.get(t.id), admin=admin) for t in targets]
     common = dict(
         month=x_budget.month_start().strftime("%Y-%m"), month_reads=reads, monthly_budget_usd=budget,
         cost_per_read_usd=x_budget.COST_PER_READ_USD, lookup_cost_usd=x_budget.LOOKUP_COST_USD,
         lookup_cost_included=False, **budget_summary(budget, reads),
+        **worst_case(source.config if source is not None else None, targets),
     )
     out = AdminXDashboard(**common, accounts=accounts) if admin else PublicXDashboard(**common, accounts=accounts)
     return {"data": out}

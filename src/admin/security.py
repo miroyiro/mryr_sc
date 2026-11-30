@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable
 from datetime import date, datetime
 
+from src.config.settings import settings
 from src.utils.time import KST, now_kst
 
 # --- 비밀번호 해시 (hashlib.scrypt) ---
@@ -125,3 +126,7 @@ class DailyLimiter:
 
     def reset(self) -> None:   # 테스트용
         self._day, self._count = None, 0
+
+
+# X users/by 조회(유료) 하루 한도. 한도 값은 매번 settings 에서 읽음
+lookup_limiter = DailyLimiter(lambda: settings.X_LOOKUP_DAILY_LIMIT)

@@ -34,7 +34,8 @@ PUBLIC_FORBIDDEN = {
 }
 
 PUBLIC_X_KEYS = {"month", "month_reads", "est_spent_usd", "monthly_budget_usd", "budget_used_pct", "budget_state",
-                 "cost_per_read_usd", "lookup_cost_usd", "lookup_cost_included", "accounts"}
+                 "cost_per_read_usd", "lookup_cost_usd", "lookup_cost_included", "worst_case_month_usd",
+                 "worst_case_per_account_usd", "accounts"}
 PUBLIC_ACCOUNT_KEYS = {"id", "handle", "state", "status", "is_verified", "last_crawled_at", "last_run_at",
                        "last_run_status", "month_reads", "month_collected", "est_cost_usd"}
 ADMIN_ACCOUNT_KEYS = PUBLIC_ACCOUNT_KEYS | {"last_error_type", "last_error_at"}

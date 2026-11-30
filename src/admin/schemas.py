@@ -129,6 +129,8 @@ class PublicXDashboard(BaseModel):
     cost_per_read_usd: float
     lookup_cost_usd: float              # 계정 추가 때 users/by 조회 1명당 비용
     lookup_cost_included: bool          # False: 위 조회 비용은 est_spent_usd 에 안 들어감
+    worst_case_month_usd: float         # (active+검증 계정 수) × per_run_read_cap × 0.005 × 30 (하루 1회 가정)
+    worst_case_per_account_usd: float   # 계정 1개가 늘 때 더해지는 최악 추정 (추가 확인창용)
     accounts: list[PublicXAccount]
 
 
