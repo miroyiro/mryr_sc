@@ -30,11 +30,13 @@ _sleep = asyncio.sleep   # 테스트에서 바꿔 끼워 재시도 대기를 0�
 
 
 class ApiError(Exception):
-    """키가 빠진 실패 메시지. status = HTTP 상태 (연결 오류면 None)."""
+    """키가 빠진 실패 메시지. status = HTTP 상태 (연결 오류면 None).
+    detail = 응답 본문에서 컬렉터가 골라 낸 실패 이유 (예: KOPIS returncode·errmsg). 키 제거·길이 제한된 값만."""
 
-    def __init__(self, message: str, status: int | None = None):
+    def __init__(self, message: str, status: int | None = None, detail: str | None = None):
         super().__init__(message)
         self.status = status
+        self.detail = detail
 
 
 class TooManySkipped(Exception):
@@ -63,6 +65,16 @@ class BaseApiCollector:
         if self._own_client:
             await self.client.aclose()
 
+    def error_detail(self, resp: httpx.Response) -> str | None:
+        """4xx·5xx 응답 본문에서 실패 이유를 골라 돌려주는 훅. 기본은 아무것도 안 남김 (본문 원문은 절대 X).
+        오버라이드 규칙: 필요한 필드만 꺼내고, 키가 섞여 있으면 지우고, 길이를 자른다. 못 읽으면 None."""
+        return None
+
+    def _http_error(self, where: str, resp: httpx.Response) -> ApiError:
+        detail = self.error_detail(resp)
+        msg = f"{where} → {resp.status_code}" + (f" ({detail})" if detail else "")
+        return ApiError(msg, resp.status_code, detail)
+
     async def get(self, url: str, *, params: dict[str, Any] | None = None) -> httpx.Response:
         where = f"{self.source.name} GET {urlsplit(url).path}"   # 쿼리스트링(키) 제외
         last: ApiError | None = None
@@ -75,13 +87,13 @@ class BaseApiCollector:
                 await _sleep(2 ** attempt)
                 continue
             if resp.status_code == 429 or resp.status_code >= 500:
-                last = ApiError(f"{where} → {resp.status_code}", resp.status_code)
+                last = self._http_error(where, resp)
                 wait = _retry_after_sec(resp) or 2 ** attempt
                 log.warning("%s, retry %s in %ss", last, attempt, wait)
                 await _sleep(wait)
                 continue
             if resp.status_code >= 400:
-                raise ApiError(f"{where} → {resp.status_code}", resp.status_code)
+                raise self._http_error(where, resp)
             return resp
         assert last is not None
         raise last
