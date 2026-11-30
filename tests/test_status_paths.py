@@ -91,3 +91,20 @@ def test_index_assets_use_status_prefix():
     assert f'src="{paths.STATIC_PREFIX}/app.js"' in html
     js = (STATIC / "app.js").read_text(encoding="utf-8")
     assert f'fetch("{paths.API_PREFIX}"' in js
+
+
+def test_frontend_references_are_absolute_status_paths():
+    """4단계: / 에서도 같은 화면이 열린다 (Caddy rewrite, 주소창은 /). 상대경로면 / 기준으로 풀려 깨지므로
+    index.html 의 href·src, app.css 의 url(), app.js 의 fetch( 첫 인자는 전부 /status/ 로 시작해야 한다."""
+    import re
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    css = (STATIC / "app.css").read_text(encoding="utf-8")
+    js = (STATIC / "app.js").read_text(encoding="utf-8")
+    refs = re.findall(r'\b(?:href|src)\s*=\s*["\']([^"\']*)["\']', html)
+    refs += re.findall(r'url\(\s*["\']?([^"\')]*)', css)
+    fetches = re.findall(r'fetch\(\s*([^,)]*)', js)
+    assert refs and fetches
+    for ref in refs:
+        assert ref.startswith(paths.UI_PREFIX + "/"), ref
+    for arg in fetches:
+        assert re.match(r'["\']' + re.escape(paths.UI_PREFIX + "/"), arg.strip()), arg
