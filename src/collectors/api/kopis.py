@@ -37,6 +37,11 @@ RATIO_MIN_TOTAL = 10       # 비율은 상세 조회가 이 건수 이상일 때
 # 건수와 상관없이 상세를 전부 건너뛰면 실패 (소량이라 위 두 기준에 안 걸려도 '0건 완료'로 덮지 않음)
 
 
+# 목록 호출 4xx 실패 메시지에 남길 요청 파라미터 — 화이트리스트. service(키)는 절대 넣지 않는다
+LIST_PARAM_KEYS = ("stdate", "eddate", "afterdate", "shcate", "cpage", "rows")
+ERROR_DETAIL_MAX = 200
+
+
 class KopisCollector(BaseApiCollector):
     source_name = "kopis"
     accept = "application/xml"
@@ -51,6 +56,22 @@ class KopisCollector(BaseApiCollector):
         if settings.KOPIS_API_KEY is None or not settings.KOPIS_API_KEY.get_secret_value():
             raise ApiError("KOPIS_API_KEY not set")
         return settings.KOPIS_API_KEY.get_secret_value()
+
+    def error_detail(self, resp) -> str | None:
+        """KOPIS 에러 XML 에서 returncode·errmsg 만. 본문 원문은 안 남김, 키가 섞여 있으면 ***, 200자 제한.
+        XML 이 아니거나 두 태그가 다 없으면 None → 기존 메시지(경로 → 상태코드)만."""
+        try:
+            root = ET.fromstring(resp.text)
+        except ET.ParseError:
+            return None
+        code, msg = root.findtext(".//returncode"), root.findtext(".//errmsg")
+        if code is None and msg is None:
+            return None
+        detail = f"returncode={(code or '').strip()}, errmsg={(msg or '').strip()}"
+        key = settings.KOPIS_API_KEY.get_secret_value() if settings.KOPIS_API_KEY else ""
+        if key:
+            detail = detail.replace(key, "***")
+        return detail[:ERROR_DETAIL_MAX]
 
     async def collect(self, target: ScrapeTarget | None, params: dict | None = None) -> CollectResult:
         """POST /internal/kopis/sync {afterdate?, shcate?} 또는 스케줄(params 없음)."""
@@ -156,10 +177,14 @@ class KopisCollector(BaseApiCollector):
         if shcate:
             params["shcate"] = shcate
 
-        response = await self.get(
-            BASE_URL,
-            params=params,
-        )
+        try:
+            response = await self.get(BASE_URL, params=params)
+        except ApiError as exc:
+            if exc.status is None or not 400 <= exc.status < 500:
+                raise
+            # 어떤 조건으로 불렀다가 거절됐는지 — 화이트리스트 키만 (service 제외)
+            shown = " ".join(f"{k}={params[k]}" for k in LIST_PARAM_KEYS if k in params)
+            raise ApiError(f"{exc} [params: {shown}]", exc.status, exc.detail) from exc
 
         return self.parse_list(response.text)
 

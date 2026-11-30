@@ -95,3 +95,59 @@ def test_kopis_missing_key(monkeypatch):
     monkeypatch.setattr(settings, "KOPIS_API_KEY", None)
     with pytest.raises(ApiError, match="KOPIS_API_KEY not set"):
         _run(KopisCollector, "kopis-t-nokey", lambda req: httpx.Response(200), lambda c: c.fetch_detail("PF1"))
+
+
+# ---------- 실패 메시지에 KOPIS returncode·errmsg / 목록 요청 파라미터 (키는 절대 X) ----------
+def _err_xml(code, msg):
+    return f"<dbs><db><returncode>{code}</returncode><errmsg>{msg}</errmsg></db></dbs>"
+
+
+def _stored(exc):
+    """scrape_error 에 저장되는 것 = repr(exc) + traceback (연결된 원래 예외 포함)."""
+    return repr(exc) + "".join(traceback.format_exception(exc))
+
+
+def test_kopis_400_message_has_returncode_errmsg(kopis_key):
+    with pytest.raises(ApiError) as ei:
+        _run(KopisCollector, "kopis-rc1", lambda req: httpx.Response(400, text=_err_xml("02", "INVALID PARAM")),
+             lambda c: c.fetch_detail("PF000001"))
+    msg = str(ei.value)
+    assert "→ 400" in msg and "returncode=02" in msg and "errmsg=INVALID PARAM" in msg
+    assert ei.value.status == 400
+
+
+def test_kopis_error_detail_never_contains_key(kopis_key):
+    body = _err_xml("99", f"SERVICE KEY {SECRET} IS NOT REGISTERED" + "x" * 500)   # 응답에 키가 섞여 와도
+    with pytest.raises(ApiError) as ei:
+        _run(KopisCollector, "kopis-rc2", lambda req: httpx.Response(400, text=body),
+             lambda c: c.fetch_detail("PF000001"))
+    assert SECRET not in _stored(ei.value)
+    assert "returncode=99" in str(ei.value) and "***" in str(ei.value)
+    assert len(ei.value.detail) <= 200
+
+
+@pytest.mark.parametrize("body", ["<html><body>Bad Request</body></html>", "", "not xml at all"])
+def test_kopis_400_non_xml_body(kopis_key, body):
+    with pytest.raises(ApiError) as ei:
+        _run(KopisCollector, f"kopis-rc3-{len(body)}", lambda req: httpx.Response(400, text=body),
+             lambda c: c.fetch_detail("PF000001"))
+    assert str(ei.value) == "kopis-rc3-%d GET /openApi/restful/pblprfr/PF000001 → 400" % len(body)
+
+
+def test_kopis_list_4xx_message_has_request_params_without_key(kopis_key):
+    seen = []
+
+    def handler(req):
+        seen.append(str(req.url))
+        return httpx.Response(400, text=_err_xml("02", "BAD"))
+
+    with pytest.raises(ApiError) as ei:
+        _run(KopisCollector, "kopis-rc4", handler,
+             lambda c: c.fetch_list(stdate="20261031", eddate="20261130", afterdate="20261123", shcate="CCCD"))
+    assert SECRET in seen[0]                                   # 실제 요청엔 키가 들어감
+    msg = str(ei.value)
+    for part in ("stdate=20261031", "eddate=20261130", "afterdate=20261123", "shcate=CCCD", "cpage=1", "rows=100"):
+        assert part in msg, msg
+    assert "returncode=02" in msg and ei.value.status == 400
+    stored = _stored(ei.value)
+    assert SECRET not in stored and "service" not in stored
