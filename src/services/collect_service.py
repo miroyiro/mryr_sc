@@ -136,5 +136,5 @@ def _error_type(exc: Exception) -> str:
     if isinstance(exc, TooManySkipped):
         return "too_many_skipped"
     name = type(exc).__name__
-    status = getattr(getattr(exc, "response", None), "status_code", None)
+    status = getattr(getattr(exc, "response", None), "status_code", None) or getattr(exc, "status", None)  # ApiError.status
     return f"http_{status}" if status else name.lower()

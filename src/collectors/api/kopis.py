@@ -41,6 +41,13 @@ RATIO_MIN_TOTAL = 10       # 비율은 상세 조회가 이 건수 이상일 때
 LIST_PARAM_KEYS = ("stdate", "eddate", "afterdate", "shcate", "cpage", "rows")
 ERROR_DETAIL_MAX = 200
 
+# 목록 호출 재시도: 06:00 스케줄에서 400 이 났다가 같은 요청 수동 재현은 성공 → 일시 오류로 보고 400 도 재시도.
+# 429·5xx·타임아웃은 base get() 이 원래 재시도. 총 3회(settings.HTTP_MAX_RETRIES), 대기 2s→5s, 대기 합 상한 15s.
+# 상세 호출은 제외 (상세 400 은 그 공연만 건너뜀, NO_SKIP_STATUS 참고). 401·403·404 등 나머지 4xx 는 재시도 안 함.
+LIST_RETRY_STATUS = frozenset({400})
+LIST_BACKOFF = (2, 5)
+LIST_MAX_TOTAL_WAIT = 15
+
 
 class KopisCollector(BaseApiCollector):
     source_name = "kopis"
@@ -178,7 +185,8 @@ class KopisCollector(BaseApiCollector):
             params["shcate"] = shcate
 
         try:
-            response = await self.get(BASE_URL, params=params)
+            response = await self.get(BASE_URL, params=params, retry_status=LIST_RETRY_STATUS,
+                                      backoff=LIST_BACKOFF, max_total_wait=LIST_MAX_TOTAL_WAIT)
         except ApiError as exc:
             if exc.status is None or not 400 <= exc.status < 500:
                 raise

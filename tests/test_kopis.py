@@ -286,3 +286,148 @@ def test_no_details_is_not_all_skipped(monkeypatch):
     c, out, calls = _collect_with(monkeypatch, [], lambda m: None)         # 목록 0건 = 건너뛴 것 없음 → 정상 완료
     assert not isinstance(out, Exception), out
     assert out.items == [] and c.skipped == [] and calls == []
+
+
+# ---------- 목록(fetch_list) 재시도: 400·5xx·타임아웃만, 총 3회, 2s→5s, 대기 합 상한 ----------
+LIST_KEY = "TEST-KOPIS-LIST-KEY"
+
+
+def _list_run(monkeypatch, plan, *, call=None):
+    """목록 호출마다 plan 에서 하나씩 꺼내 응답 (int = 상태 코드, "timeout" = ReadTimeout, 200 = 1건 목록).
+    plan 이 바닥나면 200. → (결과 또는 예외, 목록 호출 수, 기록된 대기 목록)"""
+    monkeypatch.setattr(settings, "KOPIS_API_KEY", SecretStr(LIST_KEY))
+    monkeypatch.setattr(settings, "HTTP_MAX_RETRIES", 3)
+    sleeps: list[float] = []
+
+    async def _rec_sleep(sec):
+        sleeps.append(sec)
+    monkeypatch.setattr(base_api_collector, "_sleep", _rec_sleep)
+    plan = list(plan)
+    calls = []
+
+    def handler(req):
+        calls.append(req.url.path)
+        step = plan.pop(0) if plan else 200
+        if step == "timeout":
+            raise httpx.ReadTimeout("timed out", request=req)
+        if step == 200:
+            return httpx.Response(200, text=_list_xml(["PF1"]))
+        return httpx.Response(step, text="<dbs><returncode>99</returncode><errmsg>bad</errmsg></dbs>")
+
+    source = SimpleNamespace(name=f"kopis-list{next(_skip_seq)}", base_url=None,
+                             cfg=lambda k, d=None: {"delay_ms": 0}.get(k, d))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            c = KopisCollector(source, client=client)
+            try:
+                if call:
+                    return await call(c)
+                return await c.fetch_list("20261101", "20261130", afterdate="20261124", shcate="CCCD")
+            except Exception as exc:   # noqa: BLE001
+                return exc
+
+    return asyncio.run(run()), len(calls), sleeps
+
+
+def test_list_400_then_success(monkeypatch):
+    out, calls, sleeps = _list_run(monkeypatch, [400])
+    assert not isinstance(out, Exception), out
+    assert [r["mt20id"] for r in out] == ["PF1"]
+    assert calls == 2 and sleeps == [2]
+
+
+def test_list_400_twice_then_success_backoff(monkeypatch):
+    out, calls, sleeps = _list_run(monkeypatch, [400, 400])
+    assert not isinstance(out, Exception), out
+    assert calls == 3 and sleeps == [2, 5]
+
+
+def test_list_400_three_times_fails_without_key(monkeypatch):
+    from src.collectors.base_api_collector import ApiError
+    from src.services.collect_service import _error_type
+    out, calls, sleeps = _list_run(monkeypatch, [400, 400, 400])
+    assert isinstance(out, ApiError) and out.status == 400
+    assert calls == 3 and sleeps == [2, 5]          # 마지막 시도 뒤엔 대기 없음
+    assert "[params:" in str(out) and "stdate=20261101" in str(out)
+    assert LIST_KEY not in str(out) and "service" not in str(out)
+    assert _error_type(out) == "http_400"
+
+
+@pytest.mark.parametrize("step", [503, "timeout"])
+def test_list_5xx_or_timeout_not_multiplied(monkeypatch, step):
+    from src.collectors.base_api_collector import ApiError
+    out, calls, sleeps = _list_run(monkeypatch, [step] * 10)
+    assert isinstance(out, ApiError)
+    assert calls == 3 and sleeps == [2, 5]          # 3×3=9 회로 겹치지 않음
+
+
+@pytest.mark.parametrize("status", [401, 403, 404])
+def test_list_other_4xx_not_retried(monkeypatch, status):
+    from src.collectors.base_api_collector import ApiError
+    out, calls, sleeps = _list_run(monkeypatch, [status] * 3)
+    assert isinstance(out, ApiError) and out.status == status
+    assert calls == 1 and sleeps == []
+
+
+def test_list_retry_stops_at_wait_budget(monkeypatch):
+    from src.collectors.api import kopis
+    from src.collectors.base_api_collector import ApiError
+    monkeypatch.setattr(kopis, "LIST_MAX_TOTAL_WAIT", 3)   # 2 는 되고 2+5=7 > 3 → 두 번째 대기 없이 실패
+    out, calls, sleeps = _list_run(monkeypatch, [400, 400, 400])
+    assert isinstance(out, ApiError) and out.status == 400
+    assert calls == 2 and sleeps == [2]
+
+
+def test_detail_400_not_retried(monkeypatch):
+    from src.collectors.base_api_collector import ApiError
+    out, calls, sleeps = _list_run(monkeypatch, [400, 400, 400], call=lambda c: c.fetch_detail("PF1"))
+    assert isinstance(out, ApiError) and out.status == 400
+    assert calls == 1 and sleeps == []
+
+
+def test_list_retry_log_has_no_key(monkeypatch, caplog):
+    caplog.set_level("WARNING")
+    _list_run(monkeypatch, [400, 400, 400])
+    assert "attempt 1/3 failed, retry in 2s" in caplog.text
+    assert "attempt 2/3 failed, retry in 5s" in caplog.text
+    assert LIST_KEY not in caplog.text and "service=" not in caplog.text
+
+
+def test_collect_chunk_failure_is_all_or_nothing(monkeypatch):
+    """두 번째 31일 구간이 3회 모두 400 → collect() 예외, 상세 호출 0회 (앞 구간 결과도 돌려주지 않음)."""
+    from src.collectors.base_api_collector import ApiError
+    monkeypatch.setattr(settings, "KOPIS_API_KEY", SecretStr(LIST_KEY))
+    monkeypatch.setattr(settings, "HTTP_MAX_RETRIES", 3)
+
+    async def _no_sleep(_):
+        return None
+    monkeypatch.setattr(base_api_collector, "_sleep", _no_sleep)
+    stdates: list[str] = []
+    detail_calls: list[str] = []
+
+    def handler(req):
+        if req.url.path.endswith("/pblprfr"):
+            sd = req.url.params["stdate"]
+            if sd not in stdates:
+                stdates.append(sd)
+            if stdates.index(sd) == 1:
+                return httpx.Response(400)
+            return httpx.Response(200, text=_list_xml([f"PF{sd}"]))
+        detail_calls.append(req.url.path)
+        return httpx.Response(200, text=_detail_xml("PFX"))
+
+    source = SimpleNamespace(name=f"kopis-chunk{next(_skip_seq)}", base_url=None,
+                             cfg=lambda k, d=None: {"delay_ms": 0}.get(k, d))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            c = KopisCollector(source, client=client)
+            try:
+                return await c.collect(None, {"afterdate": "20261101"})
+            except Exception as exc:   # noqa: BLE001
+                return exc
+
+    out = asyncio.run(run())
+    assert isinstance(out, ApiError) and out.status == 400
+    assert len(stdates) == 2 and detail_calls == []

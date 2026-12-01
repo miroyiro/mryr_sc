@@ -75,25 +75,49 @@ class BaseApiCollector:
         msg = f"{where} → {resp.status_code}" + (f" ({detail})" if detail else "")
         return ApiError(msg, resp.status_code, detail)
 
-    async def get(self, url: str, *, params: dict[str, Any] | None = None) -> httpx.Response:
+    async def get(
+        self,
+        url: str,
+        *,
+        params: dict[str, Any] | None = None,
+        retry_status: frozenset[int] = frozenset(),
+        backoff: tuple[float, ...] | None = None,
+        max_total_wait: float | None = None,
+    ) -> httpx.Response:
+        """GET + 재시도. 시도 횟수 = settings.HTTP_MAX_RETRIES (재시도 아닌 총 시도).
+        - 기본 재시도 대상: 429 · 5xx · 연결 오류(타임아웃 포함). retry_status 로 4xx 를 추가할 수 있다 (예: KOPIS 목록 400)
+        - 대기: Retry-After > backoff[n] (모자라면 마지막 값 반복) > 2**n. 마지막 시도 뒤에는 기다리지 않는다
+        - max_total_wait: 다음 대기까지 더해 이 초를 넘으면 더 기다리지 않고 바로 실패
+        - 로그·예외 메시지는 경로만 (쿼리스트링 = 키 제외)"""
         where = f"{self.source.name} GET {urlsplit(url).path}"   # 쿼리스트링(키) 제외
+        attempts = settings.HTTP_MAX_RETRIES
+        waited = 0.0
         last: ApiError | None = None
-        for attempt in range(1, settings.HTTP_MAX_RETRIES + 1):
+        for attempt in range(1, attempts + 1):
             await self.gate.wait()
+            retry_after: float | None = None
             try:
                 resp = await self.client.get(url, params=params)
             except httpx.TransportError as exc:
                 last = ApiError(f"{where} → {type(exc).__name__}")
-                await _sleep(2 ** attempt)
-                continue
-            if resp.status_code == 429 or resp.status_code >= 500:
-                last = self._http_error(where, resp)
-                wait = _retry_after_sec(resp) or 2 ** attempt
-                log.warning("%s, retry %s in %ss", last, attempt, wait)
-                await _sleep(wait)
-                continue
-            if resp.status_code >= 400:
-                raise self._http_error(where, resp)
-            return resp
+            else:
+                code = resp.status_code
+                if code == 429 or code >= 500 or code in retry_status:
+                    last = self._http_error(where, resp)
+                    retry_after = _retry_after_sec(resp)
+                elif code >= 400:
+                    raise self._http_error(where, resp)
+                else:
+                    return resp
+            if attempt == attempts:
+                break
+            wait = retry_after or (backoff[min(attempt - 1, len(backoff) - 1)] if backoff else 2 ** attempt)
+            if max_total_wait is not None and waited + wait > max_total_wait:
+                log.warning("%s, attempt %d/%d — wait budget %ss exhausted, giving up",
+                            last, attempt, attempts, max_total_wait)
+                break
+            waited += wait
+            log.warning("%s, attempt %d/%d failed, retry in %ss", last, attempt, attempts, wait)
+            await _sleep(wait)
         assert last is not None
         raise last
