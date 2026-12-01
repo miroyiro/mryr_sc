@@ -3,94 +3,222 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>miroyiro 수집 관리</title>
-  <link rel="stylesheet" href="/status/static/app.css">
-  <!-- 인라인 스크립트·스타일 없음 (CSP default-src 'self') -->
-  <script src="/status/static/app.js" defer></script>
+  <title>MIROYIRO 수집 현황</title>
+  <link rel="icon" href="/status/static/miroyiro-logo.jpg">
+  <link rel="stylesheet" href="/status/static/css/tokens.css">
+  <link rel="stylesheet" href="/status/static/css/app.css">
+  <!-- 인라인 스크립트·스타일 없음 (CSP default-src 'self'). 모든 경로는 /status/ 절대경로 (/ 로 열려도 같은 화면) -->
+  <script type="module" src="/status/static/js/app.js"></script>
 </head>
 <body>
+  <a class="skip" href="#main">본문 바로가기</a>
+
   <header class="top">
-    <h1>miroyiro 수집 현황</h1>
-    <nav id="nav" hidden>
-      <button type="button" data-view="dashboard">대시보드</button>
-      <button type="button" data-view="sources">소스</button>
-      <button type="button" data-view="targets">대상</button>
-    </nav>
-    <div class="who">
-      <span id="who-name"></span>
-      <button type="button" id="btn-login" hidden>로그인</button>
-      <button type="button" id="btn-logout" hidden>로그아웃</button>
+    <div class="top-inner">
+      <h1 class="brand">
+        <a href="#/">
+          <img src="/status/static/miroyiro-logo.jpg" alt="MIROYIRO" width="36" height="36">
+          <span>수집 현황</span>
+        </a>
+      </h1>
+      <nav class="top-nav" aria-label="주 메뉴">
+        <a href="#/" data-route="dashboard">대시보드</a>
+        <a href="#/manage" data-route="manage" class="auth-only">관리</a>
+      </nav>
+      <div class="who">
+        <span id="who-name" class="who-name"></span>
+        <a href="#/login" id="btn-login" class="btn btn-small" hidden>로그인</a>
+        <button type="button" id="btn-logout" class="btn btn-small btn-ghost" hidden>로그아웃</button>
+      </div>
     </div>
   </header>
 
-  <main>
-    <!-- 상태 표시 (로딩·오류). 내용은 app.js 가 textContent 로만 넣음 -->
-    <p id="loading" class="state" hidden>불러오는 중…</p>
-    <div id="error" class="state error" hidden>
+  <main id="main" tabindex="-1">
+    <!-- 화면 전체 상태 (부팅·관리 화면). 내용은 JS 가 textContent 로만 넣음 -->
+    <p id="loading" class="state" role="status" aria-live="polite" hidden>불러오는 중…</p>
+    <div id="error" class="state state-error" role="alert" hidden>
       <p>데이터를 불러오지 못했습니다. 잠시 후 다시 시도해 주세요</p>
-      <button type="button" id="btn-retry">다시 시도</button>
+      <button type="button" id="btn-retry" class="btn">다시 시도</button>
     </div>
 
-    <section id="view-login" hidden>
-      <h2>로그인</h2>
-      <form id="login-form" autocomplete="on">
-        <label>아이디 <input name="username" autocomplete="username" required maxlength="50"></label>
-        <label>비밀번호 <input name="password" type="password" autocomplete="current-password" required maxlength="256"></label>
-        <button type="submit">로그인</button>
-        <p id="login-msg" class="msg"></p>
-      </form>
-    </section>
-
-    <section id="view-dashboard" hidden>
-      <p id="dash-empty" class="state" hidden></p>
-      <p class="meta">가동 시작 시각: <span id="dash-started"></span></p>
-      <h2>소스별 수집 건수</h2>
-      <table><thead><tr><th>소스</th><th>건수</th></tr></thead><tbody id="dash-counts"></tbody></table>
-      <h2>최근 잡</h2>
-      <table>
-        <thead><tr><th>#</th><th>소스</th><th>상태</th><th>수집</th><th>중복</th><th>오류</th><th>시작</th><th>종료</th></tr></thead>
-        <tbody id="dash-jobs"></tbody>
-      </table>
-      <div id="dash-errors-wrap" hidden>
-        <h2>미해결 에러 유형별 건수</h2>
-        <table><thead><tr><th>유형</th><th>건수</th></tr></thead><tbody id="dash-errors"></tbody></table>
-      </div>
-    </section>
-
-    <section id="view-sources" hidden>
-      <h2>소스</h2>
-      <table>
-        <thead><tr><th>이름</th><th>타입</th><th>활성</th><th>마지막 잡</th><th class="auth-only">월 예산(USD)</th></tr></thead>
-        <tbody id="sources-body"></tbody>
-      </table>
-    </section>
-
-    <section id="view-targets" hidden>
-      <h2>수집 대상</h2>
-      <table>
-        <thead><tr><th>#</th><th>소스</th><th>타입</th><th>대상</th><th>상태</th><th class="auth-only">검증</th></tr></thead>
-        <tbody id="targets-body"></tbody>
-      </table>
-      <div class="pager">
-        <button type="button" id="btn-prev">이전</button>
-        <span id="page-info"></span>
-        <button type="button" id="btn-next">다음</button>
-      </div>
-      <div id="target-detail" class="detail" hidden>
-        <h3>대상 상세</h3>
-        <dl id="target-detail-list"></dl>
-        <!-- 로그인 사용자만 보임. 숨김은 편의일 뿐, 권한은 서버가 매번 검사 -->
-        <div id="target-edit" class="edit" hidden>
-          <label for="note-input">메모 (500자)</label>
-          <textarea id="note-input" maxlength="500" rows="3"></textarea>
-          <div class="edit-actions">
-            <button type="button" id="btn-note-save">메모 저장</button>
-            <button type="button" id="btn-verify" hidden>X 대상 검증 (admin)</button>
-          </div>
-          <p id="edit-msg" class="msg"></p>
+    <!-- ===================================================== 5-a 공개 대시보드 -->
+    <div id="view-dashboard" class="view" hidden>
+      <section class="panel x-panel" aria-labelledby="x-title">
+        <div class="panel-head">
+          <h2 id="x-title">X 공식 계정 수집</h2>
+          <span id="x-month" class="panel-meta"></span>
         </div>
-      </div>
+
+        <div id="x-loading" class="skeleton-group" aria-hidden="true">
+          <div class="skeleton skeleton-stat"></div>
+          <div class="skeleton skeleton-stat"></div>
+          <div class="skeleton skeleton-line"></div>
+        </div>
+        <div id="x-error" class="state state-error" role="alert" hidden>
+          <p>X 현황을 불러오지 못했습니다.</p>
+          <button type="button" class="btn" data-retry="x">다시 시도</button>
+        </div>
+
+        <div id="x-body" hidden>
+          <div class="stats">
+            <div class="stat">
+              <p class="stat-label">수집 대상</p>
+              <p class="stat-value"><span id="x-active">0</span><span class="stat-sub"> / <span id="x-max">0</span></span></p>
+              <p class="stat-note">활성 계정 (검증 대기 포함)</p>
+            </div>
+            <div class="stat">
+              <p class="stat-label">이번 달 사용 <span class="stat-hint">추정</span></p>
+              <p class="stat-value"><span id="x-spent">$0.00</span><span class="stat-sub" id="x-budget"></span></p>
+              <meter id="x-meter" min="0" max="100" low="80" high="99.9" optimum="0" value="0"
+                     aria-label="이번 달 X 예산 사용률" hidden></meter>
+              <p class="stat-note"><span id="x-budget-state" class="chip"></span></p>
+            </div>
+          </div>
+
+          <ul id="x-chips" class="chip-summary" aria-label="계정 상태 요약">
+            <li class="chip chip-paused" data-state="paused">일시정지 <b data-count>0</b></li>
+            <li class="chip chip-error" data-state="error">오류 <b data-count>0</b></li>
+            <li class="chip chip-pending" data-state="pending">검증 대기 <b data-count>0</b></li>
+            <li class="chip chip-collecting" data-state="collecting">수집 중 <b data-count>0</b></li>
+          </ul>
+
+          <p id="x-empty" class="empty" hidden>아직 등록된 X 계정이 없습니다</p>
+          <ul id="x-accounts" class="cards cards-accounts"></ul>
+          <p id="x-footnote" class="footnote"></p>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="sources-title">
+        <div class="panel-head">
+          <h2 id="sources-title">수집 소스</h2>
+          <span id="sources-started" class="panel-meta"></span>
+        </div>
+
+        <div id="sources-loading" class="skeleton-group skeleton-cards" aria-hidden="true">
+          <div class="skeleton skeleton-card"></div>
+          <div class="skeleton skeleton-card"></div>
+          <div class="skeleton skeleton-card"></div>
+        </div>
+        <div id="sources-error" class="state state-error" role="alert" hidden>
+          <p>소스 현황을 불러오지 못했습니다.</p>
+          <button type="button" class="btn" data-retry="sources">다시 시도</button>
+        </div>
+        <p id="sources-empty" class="empty" hidden></p>
+        <ul id="source-cards" class="cards cards-sources" hidden></ul>
+      </section>
+
+      <section class="panel about" aria-labelledby="about-title">
+        <h2 id="about-title">무엇을 가져오나요?</h2>
+        <p class="about-lead">공연·애니·영화 소식과 공식 X 계정 공지를 자동으로 모아 미로이로 일정에 반영합니다.</p>
+        <ul class="about-list">
+          <li><b>KOPIS 공연</b><span>공연예술통합전산망의 공연 일정·장소</span></li>
+          <li><b>Anissia 애니 편성</b><span>요일별 애니메이션 방영 편성</span></li>
+          <li><b>TMDB 영화·드라마</b><span>개봉·공개 예정 작품 정보</span></li>
+          <li><b>X 공식 계정</b><span>등록된 공식 계정의 공지·이벤트 소식</span></li>
+        </ul>
+        <p class="footnote">이 공개 화면에는 계정 핸들·상태·건수·추정 비용만 표시됩니다. 수집 원문과 내부 설정은 보이지 않습니다.</p>
+      </section>
+    </div>
+
+    <!-- ===================================================== 로그인 (5-b 에서 디자인) -->
+    <section id="view-login" class="view panel narrow" aria-labelledby="login-title" hidden>
+      <h2 id="login-title">로그인</h2>
+      <p class="login-lead">관리 기능은 로그인한 운영자만 쓸 수 있습니다.</p>
+      <form id="login-form" class="form" autocomplete="on" novalidate>
+        <label for="login-username">아이디</label>
+        <input id="login-username" name="username" type="text" autocomplete="username" autocapitalize="none"
+               spellcheck="false" required maxlength="50" aria-describedby="login-msg">
+        <label for="login-password">비밀번호</label>
+        <input id="login-password" name="password" type="password" autocomplete="current-password" required
+               maxlength="256" aria-describedby="login-msg">
+        <p id="login-msg" class="msg" role="alert"></p>
+        <button type="submit" class="btn btn-primary">로그인</button>
+      </form>
+      <p class="login-back"><a href="#/" id="login-back" hidden>공개 현황 화면으로 돌아가기</a></p>
     </section>
+
+    <!-- ===================================================== 관리 (로그인 전용. 5-c 에서 디자인, 지금은 기존 기능 이전) -->
+    <div id="view-manage" class="view" hidden>
+      <section class="panel" aria-labelledby="jobs-title">
+        <h2 id="jobs-title">최근 잡</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>#</th><th>소스</th><th>상태</th><th>수집</th><th>중복</th><th>오류</th><th>시작</th><th>종료</th></tr></thead>
+            <tbody id="dash-jobs"></tbody>
+          </table>
+        </div>
+        <h3>미해결 에러 유형별 건수</h3>
+        <div class="table-wrap">
+          <table><thead><tr><th>유형</th><th>건수</th></tr></thead><tbody id="dash-errors"></tbody></table>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="msources-title">
+        <h2 id="msources-title">소스</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>이름</th><th>타입</th><th>활성</th><th>마지막 잡</th><th>월 예산(USD)</th></tr></thead>
+            <tbody id="sources-body"></tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel" aria-labelledby="targets-title">
+        <h2 id="targets-title">수집 대상</h2>
+        <div class="table-wrap">
+          <table>
+            <thead><tr><th>#</th><th>소스</th><th>타입</th><th>대상</th><th>상태</th><th>검증</th><th><span class="sr-only">상세</span></th></tr></thead>
+            <tbody id="targets-body"></tbody>
+          </table>
+        </div>
+        <div class="pager">
+          <button type="button" id="btn-prev" class="btn btn-small">이전</button>
+          <span id="page-info"></span>
+          <button type="button" id="btn-next" class="btn btn-small">다음</button>
+        </div>
+        <div id="target-detail" class="detail" hidden>
+          <h3 id="target-detail-title" tabindex="-1">대상 상세</h3>
+          <dl id="target-detail-list"></dl>
+          <!-- 숨김은 편의일 뿐, 권한은 서버가 매번 검사 -->
+          <div id="target-edit" class="edit">
+            <label for="note-input">메모 (500자)</label>
+            <textarea id="note-input" maxlength="500" rows="3"></textarea>
+            <div class="edit-actions">
+              <button type="button" id="btn-note-save" class="btn">메모 저장</button>
+              <button type="button" id="btn-verify" class="btn" hidden>X 대상 검증 (admin)</button>
+            </div>
+            <p id="edit-msg" class="msg" role="status" aria-live="polite"></p>
+          </div>
+        </div>
+      </section>
+    </div>
   </main>
+
+  <!-- 카드 틀. JS 가 clone 후 textContent 로만 채움 -->
+  <template id="tpl-account">
+    <li class="card account">
+      <div class="card-head">
+        <span class="handle" data-f="handle"></span>
+        <span class="chip" data-f="state"></span>
+      </div>
+      <dl class="facts">
+        <div><dt>이번 달 수집</dt><dd data-f="collected"></dd></div>
+        <div><dt>마지막 실행</dt><dd data-f="last_run"></dd></div>
+      </dl>
+    </li>
+  </template>
+  <template id="tpl-source">
+    <li class="card source">
+      <div class="card-head">
+        <h3 class="card-title" data-f="name"></h3>
+        <span class="chip" data-f="state"></span>
+      </div>
+      <p class="big-number"><span data-f="count"></span><span class="unit">건</span></p>
+      <dl class="facts">
+        <div><dt>마지막 실행</dt><dd data-f="last_run"></dd></div>
+        <div><dt>마지막 성공</dt><dd data-f="last_success"></dd></div>
+      </dl>
+    </li>
+  </template>
 </body>
 </html>

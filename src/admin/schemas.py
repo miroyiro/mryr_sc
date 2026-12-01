@@ -131,6 +131,7 @@ class PublicXDashboard(BaseModel):
     lookup_cost_included: bool          # False: 위 조회 비용은 est_spent_usd 에 안 들어감
     worst_case_month_usd: float         # (active+검증 계정 수) × per_run_read_cap × 0.005 × 30 (하루 1회 가정)
     worst_case_per_account_usd: float   # 계정 1개가 늘 때 더해지는 최악 추정 (추가 확인창용)
+    max_active_accounts: int            # 활성 X 계정 상한 = settings.X_MAX_ACTIVE_ACCOUNTS (화면 'N/30' 의 30. 5단계 공개 결정)
     accounts: list[PublicXAccount]
 
 
