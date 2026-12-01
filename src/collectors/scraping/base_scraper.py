@@ -34,6 +34,11 @@ class LayoutChanged(Exception):
     collect_service 가 받으면 target 을 broken 으로 바꿔서 관리자에게 알림 (조용히 0건 수집 방지)."""
 
 
+class FeedGone(LayoutChanged):
+    """피드 URL 이 404·410 → 주소가 없어짐. LayoutChanged 와 같은 경로로 target 을 broken 으로 (1회에 바로).
+    collect_service 의 error_type 은 'feed_not_found' 로 구분."""
+
+
 class _SourceGate:
     """같은 소스로 가는 요청 사이 최소 간격 보장. 동시에 여러 코루틴이 불러도 순서대로 통과."""
 

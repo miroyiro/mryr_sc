@@ -14,7 +14,7 @@ import logging
 
 from src.collectors.base_api_collector import TooManySkipped
 from src.collectors.registry import CollectorNotImplemented, build_collector
-from src.collectors.scraping.base_scraper import LayoutChanged, RobotsDisallowed
+from src.collectors.scraping.base_scraper import FeedGone, LayoutChanged, RobotsDisallowed
 from src.collectors.types import CollectedItem
 from src.config.database import SessionLocal
 from src.models import ScrapeJob
@@ -125,6 +125,8 @@ def _error_type(exc: Exception) -> str:
         return "collector_not_implemented"
     if isinstance(exc, RobotsDisallowed):
         return "robots_disallow"
+    if isinstance(exc, FeedGone):          # LayoutChanged 하위 → 먼저 검사 (broken 처리는 똑같이 됨)
+        return "feed_not_found"
     if isinstance(exc, LayoutChanged):
         return "layout_changed"
     if isinstance(exc, PermissionError):
