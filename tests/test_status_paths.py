@@ -108,3 +108,24 @@ def test_frontend_references_are_absolute_status_paths():
         assert ref.startswith(paths.UI_PREFIX + "/"), ref
     for arg in fetches:
         assert re.match(r'["\']' + re.escape(paths.UI_PREFIX + "/"), arg.strip()), arg
+
+
+def test_rewritten_root_request_keeps_public_read_and_write_auth(client):
+    """4단계: Caddy 가 / 와 /?x=1 을 /status, /status?x=1 로 rewrite 해서 넘긴다 (앱 코드는 그대로).
+    rewrite 뒤에도 익명 읽기(PUBLIC_READ)는 되고 변경은 401 — 인증·CSRF 세부는 test_admin_auth.py."""
+    for path in ("/status", "/status?x=1"):
+        r = client.get(path)
+        assert r.status_code == 200 and "text/html" in r.headers["content-type"], path
+    assert client.get("/status/api/dashboard").status_code == 200
+    assert client.patch("/status/api/targets/1/note", json={"note": "x"}).status_code == 401
+    assert client.get("/").status_code == 404           # 앱 자체엔 / 라우트 없음 (/ 는 프록시 rewrite 로만)
+
+
+def test_static_files_served_only_under_status_static(client):
+    """5단계 전제: 정적 파일(로고·이미지 포함)은 /status/static/<파일명> 하나로만 서빙 → 프록시 허용 경로(/status/*) 안."""
+    assert client.get("/status/static/app.css").status_code == 200
+    for name in ("app.css", "app.js", "index.html"):
+        assert client.get(f"/static/{name}").status_code == 404
+    images = sorted(p.name for p in STATIC.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".svg", ".webp"))
+    for name in images[:1]:                             # 이미지가 있으면 하나만 확인 (없어도 통과)
+        assert client.get(f"/status/static/{name}").status_code == 200

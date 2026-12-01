@@ -22,36 +22,69 @@ def _code_lines(text: str) -> list[str]:
 
 
 def test_caddy_allows_only_root_status_and_health():
-    """허용 매처는 정확히 이 목록. / 외 와일드카드(/*, /internal/* 등)를 넣으면 깨진다."""
+    """허용 = 정확히 / (@root, 원문 경로 비교) + @allowed(/status, /status/*, /health). 와일드카드(/*, /internal/* 등) 추가 시 깨진다."""
     matchers = sorted(ln for ln in _code_lines(CADDY) if ln.startswith("@"))
-    assert matchers == ["@allowed path / /status /status/* /health", "@root path /"]
+    assert matchers == ["@allowed path /status /status/* /health",
+                        '@root expression {http.request.uri.path} == "/"']
     proxies = [ln for ln in _code_lines(CADDY) if ln.startswith("reverse_proxy")]
     assert proxies == ["reverse_proxy sc:8000"]          # 통과 경로는 한 곳뿐
     code = "\n".join(_code_lines(CADDY))
+    assert re.search(r"handle @allowed\s*\{\s*reverse_proxy sc:8000\s*\}", code)
     assert re.search(r"handle\s*\{\s*respond 404\s*\}", code)   # 나머지 전부 404
     assert "internal" not in code and "/docs" not in code and "openapi" not in code
     assert "admin off" in code                             # Caddy 관리 API 끔 (전역 옵션, 경로 아님)
 
 
 def test_caddy_rewrites_only_root_to_status():
-    """/ 는 /status 로 내부 rewrite (주소창은 / 유지, 리다이렉트 아님). rewrite 는 이 한 줄뿐."""
+    """/ 는 /status 로 내부 rewrite (주소창은 / 유지, 리다이렉트 아님). rewrite 는 이 한 줄뿐이고 handle 보다 앞."""
     code = _code_lines(CADDY)
     assert [ln for ln in code if "rewrite" in ln] == ["rewrite @root /status"]
-    assert not any(ln.startswith(("redir", "uri ")) for ln in code)
+    assert not any(ln.startswith(("redir", "uri ", "respond 30")) for ln in code)
+    assert code.index("rewrite @root /status") < code.index("handle @allowed {")
 
 
 # --- 우회 경로 회귀 -------------------------------------------------------------
-# Caddy 실행 없이 볼 수 있는 것만: (1) 허용 목록 모델 (2) 프록시를 통과할 수도 있는 경로가 앱에서 404 인지.
-# 실제 '빈 404'(본문 0바이트)는 배포 후 curl --path-as-is 로 확인 (보고서 명령).
+# 아래 표의 '프록시' 열은 실제 caddy v2.11.9 (caddy:2-alpine) + 경로를 되돌려주는 가짜 upstream 에
+# curl --path-as-is 로 보낸 결과 (4단계 작업 때 확인). 여기서는 Caddy 를 띄우지 않고 같은 규칙의 모델로 재현한다.
+#   REWRITE  : 원문 경로가 정확히 / → /status 로 rewrite 되어 대시보드
+#   PASS     : 허용 경로 그대로 통과
+#   PROXY404 : 프록시에서 빈 404
+#   APP404   : Caddy path 매처는 대소문자 무시 + 경로 정리 후 비교라 통과시키지만 원문 그대로 넘김 → 앱이 404
+REWRITE, PASS, PROXY404, APP404 = "rewrite", "pass", "proxy404", "app404"
 BYPASS = [
-    "//internal/pipeline/sources",
-    "/status/../internal/pipeline/sources",
-    "/status/%2e%2e/internal/pipeline/sources",
-    "/status/%2E%2E/internal/pipeline/sources",
-    "/openapi.json",
-    "/docs",
-    "/internal/pipeline/sources",
-    "/admin",
+    ("/", REWRITE),
+    ("/?x=1", REWRITE),
+    ("/?", REWRITE),
+    ("/status", PASS),
+    ("/status/", PASS),
+    ("/status/static/app.js", PASS),
+    ("/health", PASS),
+    ("//", PROXY404),
+    ("/./", PROXY404),
+    ("/%2e/", PROXY404),
+    ("/%2E/", PROXY404),
+    ("/%2f", PROXY404),
+    ("/./status", APP404),
+    ("/%2e/status", APP404),
+    ("/%2fstatus", APP404),
+    ("/%2Fstatus", APP404),
+    ("/Status", APP404),
+    ("/STATUS/api/me", APP404),
+    ("/HEALTH", APP404),
+    ("/%2fstatus/../internal/pipeline/sources", PROXY404),
+    ("/status%2f..%2finternal/pipeline/sources", PROXY404),
+    ("/status/../internal/pipeline/sources", PROXY404),
+    ("/status/%2e%2e/internal/pipeline/sources", PROXY404),
+    ("/status/%2E%2E/internal/pipeline/sources", PROXY404),
+    ("/Status/../internal/x", PROXY404),
+    ("//internal/pipeline/sources", PROXY404),
+    ("/internal/pipeline/sources", PROXY404),
+    ("/internal/", PROXY404),
+    ("/admin", PROXY404),
+    ("/admin/", PROXY404),
+    ("/docs", PROXY404),
+    ("/openapi.json", PROXY404),
+    ("/index.html", PROXY404),
 ]
 
 
@@ -60,30 +93,34 @@ def _allowed_patterns() -> list[str]:
     return line.split()[2:]
 
 
-def _proxy_forwards(path: str) -> bool:
-    """Caddy path 매처 근사: 정확히 같거나, '/x/*' 면 '/x/' 로 시작. 대소문자·디코딩·정리 차이는 아래에서 둘 다 검사."""
-    p = path.lower()
-    return any(p.startswith(pat[:-1]) if pat.endswith("*") else p == pat for pat in _allowed_patterns())
+def _caddy_clean(path: str) -> str:
+    """Caddy path 매처가 비교에 쓰는 모양: 퍼센트 디코딩 → 중복 슬래시 합침 → 점 정리 (끝 슬래시 유지), 소문자."""
+    p = re.sub(r"/+", "/", unquote(path))
+    cleaned = posixpath.normpath(p)
+    if p.endswith("/") and cleaned != "/":
+        cleaned += "/"
+    return cleaned.lower()
 
 
-def _forms(path: str) -> set[str]:
-    """프록시가 볼 수 있는 경로 모양: 원문 / 퍼센트 디코딩 / 점 정리·중복 슬래시 합침."""
-    decoded = unquote(path)
-    out = {path, decoded}
-    for p in (path, decoded):
-        cleaned = posixpath.normpath(p)
-        out.add("/" + cleaned.lstrip("/") if cleaned != "." else "/")
-    return out
+def _proxy(raw: str) -> tuple[str, str | None]:
+    """(분류, 앱이 받는 원문 경로). Caddyfile 의 @root·@allowed 규칙 모델."""
+    path, _, query = raw.partition("?")
+    if unquote(path) == "/":                                # @root: {http.request.uri.path} == "/" (디코딩만, 정리 X)
+        return REWRITE, "/status"
+    cleaned = _caddy_clean(path)
+    if any(cleaned.startswith(pat[:-1]) if pat.endswith("*") else cleaned == pat for pat in _allowed_patterns()):
+        return (PASS if path == cleaned else APP404), path  # 원문 그대로 전달
+    return PROXY404, None
 
 
-@pytest.mark.parametrize("path", BYPASS)
-def test_bypass_never_forwards_outside_status(path):
-    """어떤 해석으로 봐도 프록시가 넘기는 건 /status 아래뿐. /internal·/openapi·/docs·/admin 으로는 안 넘어간다."""
-    for form in _forms(path):
-        if _proxy_forwards(form):
-            assert form == "/" or form == "/status" or form.lower().startswith("/status/"), (path, form)
-    cleaned = {f for f in _forms(path) if ".." not in f and "%" not in f and "//" not in f}
-    assert not any(_proxy_forwards(f) for f in cleaned)      # 정리된 경로 기준으로는 전부 차단
+@pytest.mark.parametrize("raw,expected", BYPASS)
+def test_proxy_bypass_table(raw, expected):
+    """정확히 / (쿼리 무관) 만 rewrite. 정리하면 / 가 되는 //·/./·/%2e/ 는 rewrite 되지 않고 404."""
+    got, upstream = _proxy(raw)
+    assert got == expected, (raw, got)
+    if upstream is not None:                               # 넘어가는 건 정리 기준으로 /status 아래 또는 /health 뿐
+        c = _caddy_clean(upstream)
+        assert c in ("/status", "/health") or c.startswith("/status/"), (raw, upstream)
 
 
 def _raw_get(path: str) -> int:
@@ -106,10 +143,13 @@ def _raw_get(path: str) -> int:
     return sent["status"]
 
 
-@pytest.mark.parametrize("path", [p for p in BYPASS if p.lower().startswith("/status/")])
-def test_bypass_forwarded_under_status_is_404_in_app(path):
-    """프록시가 원문 그대로 /status/* 로 보고 넘겨도 앱은 /internal 로 라우팅하지 않는다.
-    401(internal 키 검사)이 아니라 404 → internal 핸들러에 닿지 않았다는 뜻."""
+@pytest.mark.parametrize("path", [raw for raw, exp in BYPASS if exp == APP404] + [
+    "/status/%2e%2e/internal/pipeline/sources", "/status/../internal/pipeline/sources",
+    "//", "/./", "/%2e/",
+])
+def test_paths_reaching_app_raw_are_404(path):
+    """프록시가 원문 그대로 넘기는 변형(대소문자·점·인코딩 슬래시)은 앱 라우팅에 안 걸린다.
+    401(internal 키 검사)이 아니라 404 → internal 핸들러에 닿지 않았다는 뜻. 프록시 404 경로도 이중 확인."""
     assert _raw_get(path) == 404
 
 

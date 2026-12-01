@@ -13,10 +13,13 @@
 	# path 매처는 경로를 정리(.. · %2e 해석)한 뒤 비교 → /status/../internal·//internal 우회는 404 (본문 0바이트)
 	# (로컬 caddy v2.11.9 + 가짜 upstream 으로 확인. 배포 버전에서는 보고서의 curl --path-as-is 명령으로 다시 확인)
 	# / 는 /status 화면으로 내부 rewrite (리다이렉트 아님 → 주소창은 / 그대로). 화면의 css·js·API 경로는 전부 /status/ 절대경로
-	# rewrite 는 handle 보다 먼저 실행되어 / 는 이미 /status 가 됨 → 아래 허용 목록의 / 는 사실상 중복 (의도를 드러내려고 명시)
-	@root path /
+	# @root 는 path 매처가 아니라 원문 경로 비교: path 매처는 //·/./·/%2e/ 를 / 로 정리해 버림 → 정확히 / 만 rewrite
+	# ({http.request.uri.path} = 퍼센트 디코딩만 된 경로, 점·중복 슬래시 정리 X. 쿼리 제외라 /?x=1 도 / 로 봄)
+	# rewrite 는 handle 보다 먼저 실행 → / 는 /status 가 되어 @allowed 로 통과. 그래서 @allowed 에 / 를 넣지 않음
+	# (넣으면 // 같은 변형이 정리 후 / 로 매칭되어 원문 그대로 앱에 넘어감)
+	@root expression {http.request.uri.path} == "/"
 	rewrite @root /status
-	@allowed path / /status /status/* /health
+	@allowed path /status /status/* /health
 	handle @allowed {
 		reverse_proxy sc:8000
 	}
