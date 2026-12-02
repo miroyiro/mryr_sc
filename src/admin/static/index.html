@@ -23,6 +23,7 @@
       </h1>
       <nav class="top-nav" aria-label="주 메뉴">
         <a href="#/" data-route="dashboard">대시보드</a>
+        <a href="#/review" data-route="review" class="auth-only">검수</a>
         <a href="#/manage" data-route="manage" class="auth-only">관리</a>
       </nav>
       <div class="who">
@@ -137,6 +138,23 @@
       <p class="login-back"><a href="#/" id="login-back" hidden>공개 현황 화면으로 돌아가기</a></p>
     </section>
 
+    <!-- ===================================================== 5-d KOPIS 검수 (로그인 전용, editor·admin 모두 O/X) -->
+    <section id="view-review" class="view" aria-labelledby="review-title" hidden>
+      <div class="panel x-panel">
+        <h2 id="review-title" tabindex="-1">KOPIS 공연 검수</h2>
+        <p class="hint">자동 게시되지 않은 내한 공연입니다. 승인하면 앱에 게시되고, 반려하면 사유와 함께 목록에서 빠집니다.</p>
+        <p id="review-count" class="hint"></p>
+        <p id="review-msg" class="msg" role="status" aria-live="polite"></p>
+      </div>
+      <p id="review-empty" class="state" hidden>검수할 KOPIS 공연이 없습니다</p>
+      <ul id="review-list" class="cards review-list"></ul>
+      <div class="pager">
+        <button type="button" id="review-prev" class="btn btn-small">이전</button>
+        <span id="review-page"></span>
+        <button type="button" id="review-next" class="btn btn-small">다음</button>
+      </div>
+    </section>
+
     <!-- ===================================================== 관리 (로그인 전용. 5-c 에서 디자인, 지금은 기존 기능 이전) -->
     <div id="view-manage" class="view" hidden>
       <!-- 5-c-1: X 계정 추가 (admin). 버튼·폼 숨김은 편의일 뿐, 권한은 서버가 매번 검사 -->
@@ -225,6 +243,11 @@
       <p id="confirm-line1"></p>
       <p id="confirm-line2" class="hint"></p>
       <p id="confirm-warn" class="msg" hidden></p>
+      <div id="confirm-reason-wrap" class="form" hidden>
+        <label for="confirm-reason">반려 사유 (필수, 255자까지)</label>
+        <textarea id="confirm-reason" rows="3" maxlength="255" required aria-describedby="confirm-reason-msg"></textarea>
+        <p id="confirm-reason-msg" class="msg" role="alert"></p>
+      </div>
     </div>
     <div class="dialog-actions">
       <button type="button" id="confirm-cancel" class="btn">취소</button>
@@ -233,6 +256,27 @@
   </dialog>
 
   <!-- 카드 틀. JS 가 clone 후 textContent 로만 채움 -->
+  <template id="tpl-review">
+    <li class="card review-card">
+      <div class="card-head">
+        <h3 class="review-name" data-f="title"></h3>
+        <span class="chip" data-f="verdict"></span>
+      </div>
+      <p class="review-flags" data-f="flags"></p>
+      <dl class="facts review-facts">
+        <div><dt>출연진</dt><dd data-f="cast"></dd></div>
+        <div><dt>기간</dt><dd data-f="period"></dd></div>
+        <div><dt>장소</dt><dd data-f="venue"></dd></div>
+        <div><dt>장르·내한·상태</dt><dd data-f="genre"></dd></div>
+        <div><dt>판정 사유</dt><dd data-f="reasons"></dd></div>
+        <div><dt>아티스트 매칭</dt><dd data-f="matched"></dd></div>
+        <div><dt>LLM 추천</dt><dd data-f="llm"></dd></div>
+        <div><dt>KOPIS ID</dt><dd data-f="kopis"></dd></div>
+      </dl>
+      <p class="hint" data-f="block" hidden></p>
+      <div class="card-actions" data-f="actions"></div>
+    </li>
+  </template>
   <template id="tpl-xmanage">
     <li class="card account xmanage">
       <div class="card-head">

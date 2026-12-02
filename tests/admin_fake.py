@@ -273,3 +273,120 @@ class FakeWriteStore(FakeDashboardStore):
 
     async def set_status(self, target, status):
         target.status = status
+
+
+# --- 5-d KOPIS 검수 ---
+def _review_raw(id_, source_id, *, visit="Y", cast="Ado", external_id=None):
+    """금지 필드(예매처·포스터·가격·URL·회차 안내)에 LEAK·URL 을 심음 → 응답에 보이면 화이트리스트가 뚫린 것."""
+    return SimpleNamespace(
+        id=id_, source_id=source_id, external_id=external_id or f"PF{id_}", title=None,
+        url=f"https://www.kopis.or.kr/{LEAK}", raw_data={
+            "title": "원본 제목", "cast": cast, "visit": visit, "area": "서울특별시", "genre_name": "대중음악",
+            "performance_status": "공연예정", "venue_id": f"FC-{LEAK}", "poster_url": f"https://poster/{LEAK}.jpg",
+            "booking_sites": [{"name": f"예매처 {LEAK}", "url": f"https://ticket.example/{LEAK}"}],
+            "ticket_price": f"전석 99,000원 {LEAK}", "schedule": f"토요일(18:00) {LEAK}",
+            "first_registered_at": LEAK, "updated_at": LEAK})
+
+
+def _review_item(id_, raw_id, *, title, start=None, end=None, artist_id=None, status="pending", no_event=False):
+    ev = None if no_event else {
+        "category": "jpop", "type": "concert", "title": title, "venue": "  KSPO DOME\t (올림픽홀) ",
+        "start_at": start.isoformat() if start else None, "end_at": end.isoformat() if end else None,
+        "is_all_day": True, "source": "kopis", "source_id": f"PF{raw_id}",
+        "source_url": f"https://www.kopis.or.kr/{LEAK}"}
+    return SimpleNamespace(
+        id=id_, raw_item_id=raw_id, category="concert", title=title, summary=LEAK, keywords=["Ado"],
+        event_data=ev, status=status, confidence=None, artist_id=artist_id, anime_id=None,
+        reviewed_by=None, reviewed_at=None, reject_reason=None, published_event_id=None, created_at=T0)
+
+
+class FakeReviewStore(FakeStore):
+    """KOPIS pending 검수용. 날짜는 '오늘(KST)' 기준으로 만들어 테스트가 시간이 지나도 안 깨짐.
+
+    publish 는 실제 publish_service 처럼: 잠금 → pending 확인(아니면 PublishConflict) → event_data 확인(PublishInvalid)
+    → (주입한 실패가 있으면 그 예외, 상태는 pending 그대로) → published.
+    """
+
+    def __init__(self):
+        super().__init__()
+        import asyncio
+        from datetime import timedelta
+
+        from src.utils.time import KST, now_kst
+        today = now_kst().replace(hour=0, minute=0, second=0, microsecond=0)
+        day = timedelta(days=1)
+        kopis, anissia, tmdb = (_source(3, "kopis", ), _source(4, "anissia"), _source(5, "tmdb"))
+        kopis.auto_publish = anissia.auto_publish = True
+        self.sources = {3: kopis, 4: anissia, 5: tmdb}
+        future, past = today + 30 * day, today - 3 * day
+        rows = [
+            # (item, raw)
+            (_review_item(101, 1, title="Ado WORLD TOUR", start=future, end=future + day, artist_id=7),
+             _review_raw(1, 3)),                                            # target_auto
+            (_review_item(102, 2, title="ヨルシカ LIVE", start=future), _review_raw(2, 3, cast="ヨルシカ")),  # signal
+            (_review_item(103, 3, title="재즈 나잇", start=future), _review_raw(3, 3, visit="N", cast="Kim")),  # none
+            (_review_item(104, 4, title="끝난 공연", start=past - day, end=past), _review_raw(4, 3)),
+            (_review_item(105, 5, title="날짜 없는 공연", no_event=True), _review_raw(5, 3)),
+            (_review_item(106, 6, title="初音ミク マジカルミライ", start=future), _review_raw(6, 3, cast="初音ミク")),
+            (_review_item(107, 7, title="게시된 공연", start=future, status="published"), _review_raw(7, 3)),
+            (_review_item(108, 8, title="반려된 공연", start=future, status="rejected"), _review_raw(8, 3)),
+            (_review_item(109, 9, title="시작일만 지난 공연", start=past), _review_raw(9, 3)),
+            (_review_item(110, 10, title="오늘 끝나는 공연", start=past, end=today.replace(hour=23, minute=59)),
+             _review_raw(10, 3)),
+            (_review_item(201, 21, title="애니 방영", start=future), _review_raw(21, 4)),    # anissia → 범위 밖
+            (_review_item(301, 31, title="영화", start=future), _review_raw(31, 5)),         # tmdb → 범위 밖
+        ]
+        self.items = {i.id: i for i, _ in rows}
+        self.raws = {r.id: r for _, r in rows}
+        self.publish_errors: list[Exception] = []   # 다음 publish 호출들에서 차례로 던질 예외 (backend 실패 흉내)
+        self.publish_calls = 0
+        self.fail = False
+        self._lock = asyncio.Lock()
+        self._kst = KST
+
+    def _check(self):
+        if self.fail:
+            raise RuntimeError(f"db down at /srv/app/secret.py password=hunter2 {LEAK}")
+
+    def _row(self, item):
+        raw = self.raws[item.raw_item_id]
+        return item, raw, self.sources[raw.source_id]
+
+    async def kopis_pending(self, page):
+        self._check()
+        rows = [self._row(i) for i in sorted(self.items.values(), key=lambda i: (i.created_at, i.id))
+                if i.status == "pending" and self._row(i)[2].name == "kopis"]
+        return rows[page.offset:page.offset + page.limit], len(rows)
+
+    async def review_item(self, item_id):
+        self._check()
+        item = self.items.get(item_id)
+        return self._row(item) if item else None
+
+    async def publish(self, item_id):
+        from src.services.publish_service import PublishConflict, PublishInvalid
+        self._check()
+        async with self._lock:
+            import asyncio
+            await asyncio.sleep(0)                 # 동시 요청이 실제로 겹치게
+            item = self.items.get(item_id)
+            if item is None:
+                raise LookupError(item_id)
+            if item.status != "pending":
+                raise PublishConflict(f"{item_id} is {item.status}")
+            if not item.event_data or not item.event_data.get("start_at"):
+                raise PublishInvalid("event_data.start_at 없음")
+            self.publish_calls += 1
+            if self.publish_errors:
+                raise self.publish_errors.pop(0)   # rollback 흉내: 상태는 pending 그대로
+            item.status = "published"
+            item.reviewed_by = None
+            item.published_event_id = 9000 + item_id
+
+    async def reject(self, item_id, reason):
+        self._check()
+        item = self.items.get(item_id)
+        if item is None or item.status != "pending":
+            return False
+        item.status, item.reject_reason, item.reviewed_by = "rejected", reason, None
+        return True

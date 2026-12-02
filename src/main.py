@@ -15,6 +15,7 @@ from src.api import (
 )
 from src.admin import auth_router as admin_auth
 from src.admin import read_router as admin_read
+from src.admin import review_router as admin_review
 from src.admin import web as admin_web
 from src.admin import write_router as admin_write
 from src.api.deps import require_internal_key
@@ -72,6 +73,7 @@ app.include_router(health.router)
 app.include_router(admin_auth.router)
 app.include_router(admin_read.router)
 app.include_router(admin_write.router)
+app.include_router(admin_review.router)   # 5-d KOPIS 검수 (O/X)
 admin_web.install(app)   # /status 화면·보안 헤더·/status 500 고정 JSON
 for r in INTERNAL_ROUTERS:
     app.include_router(r, dependencies=[Depends(require_internal_key)])

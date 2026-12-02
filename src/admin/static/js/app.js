@@ -7,9 +7,11 @@ import { initDashboard, loadDashboard } from "/status/static/js/dashboard.js";
 import { $ } from "/status/static/js/dom.js";
 import { initLogin, LOGIN_MESSAGES, prepareLogin } from "/status/static/js/login.js";
 import { initManage, loadManage } from "/status/static/js/manage.js";
+import { initReview, loadReview } from "/status/static/js/review.js";
+import { initConfirm } from "/status/static/js/ui.js";
 
-const VIEWS = { dashboard: "view-dashboard", login: "view-login", manage: "view-manage" };
-const LOADERS = { dashboard: loadDashboard, manage: loadManage };
+const VIEWS = { dashboard: "view-dashboard", login: "view-login", review: "view-review", manage: "view-manage" };
+const LOADERS = { dashboard: loadDashboard, review: loadReview, manage: loadManage };
 let retryFn = null;
 
 function currentRoute() {
@@ -97,8 +99,9 @@ async function route() {
     return;
   }
   returnTo = "";                                           // 로그인 화면을 떠나면 이전 복귀 대상은 버림 (아래 goLogin 이 다시 정함)
-  if (!isAuthed() && (name === "manage" || !session.me.public_read)) {
-    goLogin(name === "manage" ? "관리 화면은 " + LOGIN_MESSAGES.required : "", name);
+  const loginOnly = name === "manage" || name === "review";
+  if (!isAuthed() && (loginOnly || !session.me.public_read)) {
+    goLogin(loginOnly ? (name === "review" ? "검수 화면은 " : "관리 화면은 ") + LOGIN_MESSAGES.required : "", name);
     return;
   }
   // 대시보드는 섹션별 스켈레톤을 보여 주므로 전체 로딩 문구는 관리 화면에서만
@@ -136,7 +139,9 @@ document.addEventListener("DOMContentLoaded", () => {
   });
   initDashboard(handleFailure);
   initLogin(afterLogin);
+  initConfirm();
   initManage(handleFailure);
+  initReview(handleFailure);
   window.addEventListener("hashchange", () => {
     // #main(본문 바로가기) 같은 일반 앵커는 무시 → 화면을 다시 불러오지 않음
     if (session.me && (location.hash === "" || location.hash.startsWith("#/"))) route();

@@ -282,12 +282,16 @@ def test_api_codes_option_reads_only_detail_code():
     assert "if (resp.status >= 500 && !codes) throw new LoadError();" in code
 
 
-def test_manage_uses_codes_for_writes_and_no_native_dialogs():
-    code = _code(STATIC / "js" / "manage.js")
-    assert "codes: true" in code
+@pytest.mark.parametrize("name", ["js/manage.js", "js/review.js", "js/ui.js"])
+def test_writes_use_codes_and_no_native_dialogs(name):
+    """쓰기는 ui.send(codes: true) 로만, 확인은 <dialog>(ui.openConfirm) 로만. 브라우저 기본 confirm·alert·prompt 금지."""
+    code = _code(STATIC / name)
     for bad in ("window.confirm", "confirm(\"", "alert(", "prompt(", ".message"):
         assert bad not in code, bad
-    assert "showModal()" in code
+    if name == "js/ui.js":
+        assert "codes: true" in code and "showModal()" in code
+    else:
+        assert 'from "/status/static/js/ui.js"' in code and "openConfirm(" in code
 
 
 def test_confirm_dialog_accessible(scan):
@@ -302,16 +306,18 @@ def test_confirm_dialog_accessible(scan):
 
 def test_manage_busy_is_per_button():
     """처리 중엔 누른 버튼 하나만 disabled + aria-busy, 끝나면 해제."""
-    code = _code(STATIC / "js" / "manage.js")
-    helper = re.search(r"async function withBusy\(btn, fn\) \{(.*?)\n\}", code, re.S)
+    helper = re.search(r"async function withBusy\(btn, fn\) \{(.*?)\n\}", _code(STATIC / "js" / "ui.js"), re.S)
     assert helper
     body = helper.group(1)
     assert "btn.disabled = true" in body and 'btn.setAttribute("aria-busy", "true")' in body
     assert "btn.disabled = false" in body and 'btn.removeAttribute("aria-busy")' in body
     assert "finally" in body
-    for fn in ("setStatus", "doAdd", "saveNote", "confirmVerify"):
-        m = re.search(r"function " + fn + r"\(.*?\n\}", code, re.S)
-        assert m and "withBusy(btn" in m.group(0), fn
+    for name, fns in (("manage.js", ("setStatus", "doAdd", "saveNote", "confirmVerify")),
+                      ("review.js", ("confirmApprove", "confirmReject"))):
+        code = _code(STATIC / "js" / name)
+        for fn in fns:
+            m = re.search(r"function " + fn + r"\(.*?\n\}", code, re.S)
+            assert m and "withBusy(btn" in m.group(0), (name, fn)
 
 
 def test_xadd_form_labelled_and_client_format_check(scan):
@@ -333,3 +339,69 @@ def test_admin_only_controls_are_gated_by_role():
     for label in ("검증", "일시정지", "재개"):
         assert re.search(r'if \(admin && [^)]*\) add\("' + label + '"', code), label
     assert re.search(r'^\s*add\("메모"', code, re.M)
+
+
+# ---------------------------------------------------------------- 5-d KOPIS 검수 (정적)
+REVIEW_ROUTER = (Path(__file__).parent.parent / "src" / "admin" / "review_router.py").read_text(encoding="utf-8")
+
+
+def review_server_codes() -> set[str]:
+    """review_router.py 의 _err(4xx/5xx, "code") · _reject(..., 4xx/5xx, "code") + DONE_CODES 값."""
+    calls = re.findall(r"_(?:err|reject)\((.*?)\)", REVIEW_ROUTER, re.S)
+    codes = {m.group(1) for c in calls for m in [re.search(r"\b[45]\d\d,\s*\"([a-z_]+)\"", c)] if m}
+    done = re.search(r"DONE_CODES = \{(.*?)\}", REVIEW_ROUTER, re.S).group(1)
+    return codes | set(re.findall(r'"([a-z_]+)"', done))
+
+
+def review_error_keys() -> set[str]:
+    block = re.search(r"export const REVIEW_ERRORS = \{(.*?)\n\};", _code(STATIC / "js" / "review.js"), re.S)
+    assert block, "REVIEW_ERRORS 표를 못 찾음"
+    return set(re.findall(r"^\s{2}([a-z_]+):", block.group(1), re.M))
+
+
+def test_review_code_extraction_is_meaningful():
+    codes = review_server_codes()
+    assert len(codes) == 8
+    assert {"reason_required", "event_ended", "publish_failed", "already_published", "already_rejected"} <= codes
+
+
+def test_review_error_codes_match_review_router():
+    """화면 문구 표 키 == 서버 detail.code 집합. 서버에 code 가 생기거나 빠지면 여기서 깨짐."""
+    assert review_error_keys() == review_server_codes()
+
+
+def test_review_module_uses_only_whitelisted_fields():
+    """검수 화면은 서버 화이트리스트(ReviewItem) 밖 필드 이름을 쓰지 않는다."""
+    code = _code(STATIC / "js" / "review.js")
+    for bad in ("booking_sites", "poster_url", "ticket_price", "source_url", "raw_data", "event_data", "schedule",
+                "venue_id", "summary", "reject_reason", "reviewed_by", "artist_id", "url"):
+        # 단어 단위 (사유 코드 'missing_source_url' 같은 문자열 키는 필드 접근이 아님 → 제외)
+        assert not re.search(r"(?<![\w])\.?" + bad + r"\b(?!\s*:)", code.replace("missing_source_url", "")), bad
+    used = set(re.findall(r"\bit\.([a-z_]+)", code))
+    assert used <= set(schemas.ReviewItem.model_fields), used - set(schemas.ReviewItem.model_fields)
+
+
+def test_reject_reason_field_accessible(scan):
+    tag, a = _by_id(scan, "confirm-reason")
+    assert tag == "textarea" and "confirm-reason" in scan.label_for
+    assert a.get("maxlength") == "255" and "required" in a
+    assert a.get("aria-describedby") == "confirm-reason-msg"
+    _, msg = _by_id(scan, "confirm-reason-msg")
+    assert msg.get("role") == "alert"
+    # 빈 사유는 서버로 안 보냄 (확인창이 닫히지 않음)
+    ui = _code(STATIC / "js" / "ui.js")
+    assert re.search(r"if \(!value\) \{.*?return;", ui, re.S)
+
+
+def test_review_route_is_login_only_and_in_nav(scan):
+    app_js = _code(STATIC / "js" / "app.js")
+    assert 'review: "view-review"' in app_js and "review: loadReview" in app_js
+    assert 'name === "review"' in app_js                       # 비로그인이면 로그인 화면으로 (복귀 대상 포함)
+    nav = [a for t, a in scan.tags if t == "a" and a.get("href") == "#/review"]
+    assert nav and "auth-only" in nav[0].get("class", "")
+
+
+def test_review_approve_blocked_for_ended_or_dateless():
+    code = _code(STATIC / "js" / "review.js")
+    assert "if (it.ended || it.missing_dates) {" in code and "ok.disabled = true" in code
+    assert 'ok.setAttribute("aria-describedby", blockId)' in code

@@ -7,13 +7,13 @@
 import { api, AuthError, isAuthed, session } from "/status/static/js/api.js";
 import { STATE_LABEL, STATE_ORDER } from "/status/static/js/dashboard.js";
 import { $, button, emptyRow, fmtDateTime, fmtTime, fmtUsd, fromTemplate, row, setChip } from "/status/static/js/dom.js";
+import { FAILED, openConfirm, send as sendWith, setMsg, withBusy } from "/status/static/js/ui.js";
 
 const state = { page: 1, limit: 20, total: 0, targetId: null, targetHandle: "" };
 const xState = { dash: null };
 let onFailure = () => {};
 
 const HANDLE_RE = /^@?[A-Za-z0-9_]{1,15}$/;     // 서버와 같은 형식. 최종 판정은 서버
-const FAILED = "처리하지 못했습니다. 잠시 후 다시 시도해 주세요";
 
 // write_router.py 의 detail.code 전부 (tests/test_frontend_contract.py 가 서버 code 집합과 정확히 비교)
 export const ERROR_MESSAGES = {
@@ -55,61 +55,9 @@ function messageFor(status, code) {
   return m || STATUS_MESSAGES[status] || FAILED;
 }
 
-function setMsg(id, text, ok) {
-  $(id).textContent = text || "";
-  $(id).classList.toggle("ok", !!ok);
-}
-
 const isAdmin = () => !!(session.me && session.me.role === "admin");
 const activeCount = (d) => d.accounts.filter((a) => a.status === "active").length;
-
-/** 처리 중에는 누른 버튼 하나만 disabled + aria-busy (다른 버튼은 그대로) */
-async function withBusy(btn, fn) {
-  if (btn.disabled) return;
-  const hadFocus = document.activeElement === btn;
-  btn.disabled = true;                            // disabled 되면 브라우저가 포커스를 body 로 보냄 → 끝나고 되돌림
-  btn.setAttribute("aria-busy", "true");
-  try {
-    await fn();
-  } finally {
-    btn.disabled = false;
-    btn.removeAttribute("aria-busy");
-    const lost = !document.activeElement || document.activeElement === document.body;
-    if (hadFocus && lost && btn.isConnected) btn.focus();
-  }
-}
-
-/** 쓰기 호출: { status, data, code }. 401 은 로그인 화면으로 넘기고 null, 5xx·네트워크는 status 0 */
-async function send(path, options) {
-  try {
-    return await api(path, { ...options, codes: true });
-  } catch (e) {
-    if (e instanceof AuthError) { onFailure(e); return null; }
-    return { status: 0, data: null, code: "" };
-  }
-}
-
-// ---------------------------------------------------------------- 확인창 (<dialog>)
-let confirmAction = null;
-let confirmOpener = null;
-
-function openConfirm({ title, line1, line2, warn, okText, opener, onOk }) {
-  $("confirm-title").textContent = title;
-  $("confirm-line1").textContent = line1;
-  $("confirm-line2").textContent = line2 || "";
-  $("confirm-warn").textContent = warn || "";
-  $("confirm-warn").hidden = !warn;
-  $("confirm-ok").textContent = okText;
-  confirmAction = onOk;
-  confirmOpener = opener;
-  $("confirm-dialog").showModal();
-  $("confirm-cancel").focus();                    // 기본 포커스는 '취소' (비용 발생 버튼을 Enter 한 번에 누르지 않게)
-}
-
-function restoreFocus(fallbackId) {
-  if (confirmOpener && confirmOpener.isConnected) confirmOpener.focus();
-  else if (fallbackId) $(fallbackId).focus();
-}
+const send = (path, options) => sendWith(path, options, onFailure);   // 401 → 로그인 화면 (5-b)
 
 function budgetLine(d) {
   return "현재 최악 추정 " + fmtUsd(d.worst_case_month_usd) + "/월 · 예산 "
@@ -207,6 +155,7 @@ function confirmVerify(id, handle, btn, report) {
     line2: d ? budgetLine(d) : "",
     okText: "검증 (수집 시작)",
     opener: btn,
+    fallbackId: "xmanage-title",
     onOk: () => withBusy(btn, async () => {
       const r = await send("/targets/" + encodeURIComponent(id) + "/verify", { method: "POST" });
       if (!r) return;
@@ -259,6 +208,7 @@ async function onAddSubmit(ev) {
     warn: warns.join(" · "),
     okText: "추가 (조회 비용 발생)",
     opener: btn,
+    fallbackId: "xmanage-title",
     onOk: () => doAdd(handle, btn),
   });
 }
@@ -396,14 +346,4 @@ export function initManage(failureHandler) {
   $("xadd-form").addEventListener("submit", onAddSubmit);
   $("xadd-handle").addEventListener("input", () => $("xadd-handle").removeAttribute("aria-invalid"));
 
-  const dlg = $("confirm-dialog");
-  $("confirm-cancel").addEventListener("click", () => { confirmAction = null; dlg.close("cancel"); });
-  $("confirm-ok").addEventListener("click", () => dlg.close("ok"));
-  dlg.addEventListener("close", () => {          // 버튼·ESC 모두 여기로. ESC 는 returnValue 가 "ok" 가 아님
-    const run = dlg.returnValue === "ok" ? confirmAction : null;
-    confirmAction = null;
-    dlg.returnValue = "";
-    restoreFocus("xmanage-title");
-    if (run) run();
-  });
 }

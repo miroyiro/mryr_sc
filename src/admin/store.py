@@ -12,8 +12,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from src.models import (
     AdminSession, AdminUser, ProcessedItem, RawItem, ScrapeError, ScrapeJob, ScrapeSource, ScrapeTarget,
 )
+from src.models.enums import ProcessedStatus
+from src.repositories import processed_item_repository
 from src.schemas.common import PageParams
-from src.services import x_budget
+from src.services import publish_service, x_budget
 
 
 class DuplicateTarget(Exception):
@@ -244,3 +246,35 @@ class AdminStore:
     async def set_status(self, target: ScrapeTarget, status: str) -> None:
         target.status = status
         await self.db.commit()
+
+    # --- 5-d KOPIS 검수 (승인·반려) ---
+    async def kopis_pending(self, page: PageParams) -> tuple[list[tuple[ProcessedItem, RawItem, ScrapeSource]], int]:
+        """source=kopis · status=pending 만, 오래된 것부터. 다른 소스(anissia·tmdb …)는 이 화면 범위 밖."""
+        stmt = (select(ProcessedItem, RawItem, ScrapeSource)
+                .join(RawItem, RawItem.id == ProcessedItem.raw_item_id)
+                .join(ScrapeSource, ScrapeSource.id == RawItem.source_id)
+                .where(ScrapeSource.name == "kopis", ProcessedItem.status == ProcessedStatus.PENDING))
+        total = await self.db.scalar(select(func.count()).select_from(stmt.subquery()))
+        rows = await self.db.execute(stmt.order_by(ProcessedItem.created_at, ProcessedItem.id)
+                                     .offset(page.offset).limit(page.limit))
+        return [(r[0], r[1], r[2]) for r in rows], int(total or 0)
+
+    async def review_item(self, item_id: int) -> tuple[ProcessedItem, RawItem, ScrapeSource] | None:
+        stmt = (select(ProcessedItem, RawItem, ScrapeSource)
+                .join(RawItem, RawItem.id == ProcessedItem.raw_item_id)
+                .join(ScrapeSource, ScrapeSource.id == RawItem.source_id)
+                .where(ProcessedItem.id == item_id)
+                .execution_options(populate_existing=True))   # 승인은 다른 세션(publish_service)에서 → 최신 상태로 다시 읽음
+        row = (await self.db.execute(stmt)).first()
+        return (row[0], row[1], row[2]) if row else None
+
+    async def publish(self, item_id: int) -> None:
+        """승인 = 기존 publish_service 그대로 (FOR UPDATE → pending 확인 → backend 게시 → published).
+        reviewed_by 는 main.users.id 뜻이라 GUI 사용자 id 를 넣지 않음 (None). 누가 했는지는 감사 로그."""
+        await publish_service.publish(item_id, reviewed_by=None)
+
+    async def reject(self, item_id: int, reason: str) -> bool:
+        """pending 일 때만 rejected (조건부 UPDATE 한 번). 이미 처리됐으면 False."""
+        ok = await processed_item_repository.mark_rejected(self.db, item_id, reviewed_by=None, reason=reason)
+        await self.db.commit()
+        return ok

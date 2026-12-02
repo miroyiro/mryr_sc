@@ -176,3 +176,15 @@ th { color: var(--muted); font-weight: 600; }
 .dialog p { margin: 0 0 8px; }
 .dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
 .dialog-actions .btn { min-height: 44px; }
+
+/* 5-d KOPIS 검수 */
+.review-name { margin: 0; font-size: 16px; line-height: 1.4; word-break: break-word; }
+.review-card .card-head { align-items: flex-start; gap: 8px; }
+.review-card .card-head .chip { flex: none; }
+.review-flags { display: flex; flex-wrap: wrap; gap: 6px; margin: 8px 0 0; }
+.review-flags:empty { display: none; }
+.review-facts dd { word-break: break-word; }
+.review-card .card-actions .btn { flex: 1 1 120px; }
+.dialog textarea { font: inherit; width: 100%; padding: 8px 12px; border: 1px solid var(--line-strong); border-radius: var(--radius-sm); }
+.dialog textarea[aria-invalid="true"] { border-color: var(--chip-error-fg); }
+@media (min-width: 1024px) { .review-list { grid-template-columns: 1fr 1fr; } }
