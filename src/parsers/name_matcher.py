@@ -51,6 +51,11 @@ class NameMatcher:
     def size(self) -> int:
         return len(self._names)
 
+    @property
+    def names(self) -> tuple[CatalogName, ...]:
+        """카탈로그 이름 목록 (읽기 전용). kopis 타겟 정확 일치로 artist_id 를 확정할 때 씀."""
+        return tuple(self._names)
+
     def match(self, text: str, *, kind: Literal["artist", "anime"] | None = None,
               limit: int = 3) -> list[MatchCandidate]:
         query = normalize(text)

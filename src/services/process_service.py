@@ -4,6 +4,8 @@
 - name_matcher 로 artist/anime 후보 + confidence
 - processed_item upsert (uq_processed_raw: 재처리 = UPDATE, 검수 끝난 건 보존)
 - scrape_source.auto_publish = TRUE (kopis, anissia) 면 바로 publish
+  kopis 만 예외: 타겟 명단 정확 일치(kopis_rules: target_auto) AND 카탈로그로 artist_id 확정일 때만.
+  퍼지 후보는 artist_id·confidence 를 채우는 데까지만 (자동 게시 X). 보컬로이드·제외 명단도 pending + 로그 (rejected X)
 - 카탈로그 보강 소스(laftel, aniplus 동시방영)는 processed_item 을 거치지 않음 → catalog_service
 - tmdb 는 카탈로그 '기록 전용': raw_item 만 남기고 parse_error·backend 호출 없음
   (TMDB 결과에 main anime_id 가 없고, backend 스트리밍 반영 방식은 아직 미정)
@@ -25,6 +27,8 @@ from src.repositories import (
     error_repository, job_repository, processed_item_repository, raw_item_repository, source_repository,
     target_repository,
 )
+from src.services import kopis_rules
+from src.services.auto_publish import PublishCandidate, can_auto_publish
 from src.utils.time import now_kst
 
 log = logging.getLogger(__name__)
@@ -95,6 +99,7 @@ async def run_process_for_scrape_job(scrape_job_id: int) -> int:
 
         parser = PARSERS.get(source.name)
         matcher = await get_matcher()
+        rules, catalog = _kopis_context(matcher) if source.name == "kopis" else (None, {})
         raws = await raw_item_repository.list_for_job(session, scrape_job_id)
         pjob.total_count = len(raws)
         to_publish: list[int] = []
@@ -114,6 +119,7 @@ async def run_process_for_scrape_job(scrape_job_id: int) -> int:
                     if cand:
                         setattr(parsed, f"{cand.kind}_id", cand.id)
                         parsed.confidence = round(cand.score, 2)
+                kopis_ok = _kopis_gate(parsed, raw, source, rules, catalog) if source.name == "kopis" else False
                 # SAVEPOINT: 한 건이 DB 제약(CHECK 등)에 걸려도 트랜잭션 전체가 aborted 되지 않게
                 # (PostgreSQL 은 에러 난 트랜잭션에서 ROLLBACK 전까지 다음 쿼리를 전부 거부함)
                 async with session.begin_nested():
@@ -123,7 +129,10 @@ async def run_process_for_scrape_job(scrape_job_id: int) -> int:
                 pjob.processed_count += 1
                 # 자동 게시는 작품/아티스트가 매칭된 것만. 매칭 없으면 pending 으로 남겨 검수
                 # (안 그러면 main 에 작품 없는 방영·공연 이벤트가 대량으로 생김)
-                if source.auto_publish and (parsed.artist_id or parsed.anime_id):
+                if source.name == "kopis":
+                    if kopis_ok:
+                        to_publish.append(item_id)
+                elif source.auto_publish and (parsed.artist_id or parsed.anime_id):
                     to_publish.append(item_id)
             except Exception as exc:  # noqa: BLE001 — 한 건 실패가 전체를 막지 않게
                 pjob.failed_count += 1
@@ -142,3 +151,42 @@ async def run_process_for_scrape_job(scrape_job_id: int) -> int:
             except Exception:  # noqa: BLE001
                 log.exception("auto publish failed for processed_item %s", item_id)
     return pjob.id
+
+
+def _kopis_context(matcher: NameMatcher) -> tuple[kopis_rules.KopisRules | None, dict[str, set[int]]]:
+    """명단 로드 + 카탈로그 이름 색인. 명단이 잘못되면(충돌 등) None → 이번 가공에서 kopis 자동 게시 0건."""
+    try:
+        rules = kopis_rules.load_rules()
+    except Exception:  # noqa: BLE001 — 명단 오류가 가공 전체를 막지 않게 (fail-closed: 자동 게시만 끔)
+        log.exception("kopis 타겟 명단 로드 실패 → 자동 게시 없이 전부 pending")
+        rules = None
+    return rules, kopis_rules.catalog_index(matcher.names)
+
+
+def _kopis_gate(parsed, raw, source, rules: kopis_rules.KopisRules | None, catalog: dict[str, set[int]]) -> bool:
+    """kopis 1건 자동 게시 여부. target_auto + artist_id 확정 + can_auto_publish 통과일 때만 True.
+    확정되면 parsed.artist_id 를 카탈로그 id 로 바꾸고 confidence=1.0. 그 밖엔 상태를 건드리지 않음 (pending)."""
+    rd = raw.raw_data or {}
+    if rules is None:
+        log.info("kopis raw %s: rules_error → pending", raw.id)
+        return False
+    d = kopis_rules.decide(parsed.title, rd.get("cast"), rules=rules,
+                           fuzzy_candidate=bool(parsed.artist_id or parsed.anime_id))
+    reasons = list(d.reasons)
+    ok = False
+    if d.kind == "target_auto":
+        artist_id, why = kopis_rules.resolve_artist_id(d.target, catalog)
+        if artist_id is None:
+            reasons.append(why)
+        else:
+            parsed.artist_id, parsed.confidence = artist_id, 1.0
+            decision = can_auto_publish(PublishCandidate(
+                source_name=source.name, source_auto_publish=bool(source.auto_publish), title=parsed.title,
+                event_data=parsed.event_data, artist_id=artist_id, raw_data=rd,
+            ))
+            reasons.extend(decision.reasons)
+            ok = decision.ok
+    log.info("kopis raw %s: %s%s → %s%s", raw.id, d.kind,
+             f" [{', '.join(t.label for t in d.targets)}]" if d.targets else "",
+             "auto_publish" if ok else "pending", f" ({', '.join(reasons)})" if reasons else "")
+    return ok
