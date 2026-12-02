@@ -44,7 +44,7 @@ body:not(.authed) .auth-only { display: none; }
 
 /* ---------- 본문 ---------- */
 main { max-width: 1100px; margin: 0 auto; padding: 16px 12px 48px; }
-.view { display: grid; gap: var(--gap); }
+.view { display: grid; gap: var(--gap); grid-template-columns: minmax(0, 1fr); }   /* 표가 넓어도 열이 화면 밖으로 안 늘어남 (표는 .table-wrap 안에서 가로 스크롤) */
 .panel { background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow); padding: 18px 16px; }
 .panel.narrow { max-width: 420px; margin: 24px auto; width: 100%; }
 .panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: 8px; margin-bottom: 14px; flex-wrap: wrap; }
@@ -128,7 +128,7 @@ meter { width: 100%; height: 10px; margin: 2px 0 8px; }
 .form .btn[aria-busy="true"] { cursor: progress; }
 .login-back { margin: 16px 0 0; font-size: 14px; text-align: center; }
 .login-back a { color: var(--brand-strong); display: inline-block; min-height: 44px; line-height: 44px; }
-.table-wrap { overflow-x: auto; }
+.table-wrap { overflow-x: auto; position: relative; }   /* 안쪽 .sr-only(absolute)가 스크롤 영역 밖으로 새어 페이지 가로 스크롤을 만들지 않게 */
 table { border-collapse: collapse; width: 100%; margin: 6px 0 12px; font-size: 13px; }
 th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--line); white-space: nowrap; }
 th { color: var(--muted); font-weight: 600; }
@@ -154,3 +154,25 @@ th { color: var(--muted); font-weight: 600; }
 @media (min-width: 1024px) {
   .cards-accounts { grid-template-columns: repeat(3, 1fr); }
 }
+
+/* 5-c-1 X 계정 추가·관리 */
+.hint { color: var(--muted); font-size: 13px; margin: 6px 0 0; }
+.xadd-row { display: flex; gap: 8px; align-items: stretch; }
+.xadd-row input { flex: 1 1 auto; min-width: 0; }
+.xadd-row .btn { margin-top: 0; min-height: 44px; }
+#xmanage-title:focus { outline: none; }
+.xmanage .facts dd { word-break: break-word; }
+.card-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.card-actions:empty { display: none; }
+.card-actions .btn { min-height: 44px; }
+.btn-warn { color: var(--chip-error-fg); border-color: var(--chip-error-fg); }
+.btn[aria-busy="true"] { cursor: progress; }
+
+.dialog { border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow);
+  padding: 20px 18px; max-width: min(440px, calc(100vw - 32px)); width: 100%; color: var(--fg); background: var(--surface);
+  border-top: 4px solid var(--brand); }
+.dialog::backdrop { background: rgba(20, 20, 30, 0.45); }
+.dialog h2 { margin: 0 0 10px; font-size: 18px; }
+.dialog p { margin: 0 0 8px; }
+.dialog-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
+.dialog-actions .btn { min-height: 44px; }

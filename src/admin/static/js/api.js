@@ -7,7 +7,9 @@ export const session = { me: null };
 
 export const isAuthed = () => !!(session.me && session.me.authenticated);
 
-export async function api(path, { method = "GET", body } = {}) {
+// codes: true → 4xx·5xx 응답의 detail.code(문자열)만 꺼내 { status, data, code } 로 돌려줌 (쓰기 호출용).
+//   message 는 읽지 않는다. 5xx 인데 code 가 없으면(500 internal_error·프록시 오류) 지금처럼 LoadError.
+export async function api(path, { method = "GET", body, codes = false } = {}) {
   const headers = { Accept: "application/json" };
   if (body !== undefined) headers["Content-Type"] = "application/json";
   if (method !== "GET" && session.me && session.me.csrf_token) headers["X-CSRF-Token"] = session.me.csrf_token;
@@ -21,7 +23,17 @@ export async function api(path, { method = "GET", body } = {}) {
     throw new LoadError();               // 네트워크 실패
   }
   if (resp.status === 401) throw new AuthError();
-  if (resp.status >= 500) throw new LoadError();
+  if (resp.status >= 500 && !codes) throw new LoadError();
   const data = resp.status === 204 ? null : await resp.json().catch(() => null);
-  return { status: resp.status, data };
+  if (!codes || resp.status < 400) return { status: resp.status, data };
+  const code = errorCode(data);
+  if (resp.status >= 500 && !code) throw new LoadError();
+  return { status: resp.status, data: null, code };       // 오류 본문은 code 말고 넘기지 않음
+}
+
+// {"detail": {"code": "x_api_error", ...}} → "x_api_error". 형식이 다르면 "" (문자열 아닌 값·긴 값은 버림)
+function errorCode(data) {
+  const d = data && typeof data === "object" ? data.detail : null;
+  const code = d && typeof d === "object" ? d.code : null;
+  return typeof code === "string" && /^[a-z_]{1,40}$/.test(code) ? code : "";
 }

@@ -5,7 +5,7 @@ import { $, fmtCount, fmtDateTime, fmtTime, fmtUsd, fromTemplate, setChip, setMe
 
 // 상태 칩 순서 고정: 사람이 멈춘 것 → 오류 → 검증 대기 → 수집 중 (서버 account_state 와 같은 우선순위)
 export const STATE_ORDER = ["paused", "error", "pending", "collecting"];
-const STATE_LABEL = { paused: "일시정지", error: "오류", pending: "검증 대기", collecting: "수집 중" };
+export const STATE_LABEL = { paused: "일시정지", error: "오류", pending: "검증 대기", collecting: "수집 중" };
 
 const BUDGET_STATE = {
   unset: ["paused", "예산 미설정"],

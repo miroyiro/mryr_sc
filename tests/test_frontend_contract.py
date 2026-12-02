@@ -51,11 +51,16 @@ def test_public_dashboard_module_uses_no_login_only_fields():
     assert used == []
 
 
-def test_public_dashboard_reads_max_active_accounts():
-    """'N/30' 의 30 은 하드코딩이 아니라 공개 필드에서 (설정 변경을 화면이 따라감)."""
-    code = _code(STATIC / "js" / "dashboard.js")
+@pytest.mark.parametrize("name", ["js/dashboard.js", "js/manage.js"])
+def test_account_cap_read_from_max_active_accounts(name):
+    """'N/30'·'30개로 가득' 의 30 은 하드코딩이 아니라 max_active_accounts 에서 (상한이 바뀌면 화면도 따라감)."""
+    code = _code(STATIC / name)
     assert "max_active_accounts" in code
     assert not re.search(r"\b30\b", code)
+
+
+def test_index_html_has_no_hardcoded_account_cap():
+    assert not re.search(r"\b30\b", HTML)
 
 
 def test_state_chip_order_is_fixed():
@@ -215,8 +220,8 @@ def test_login_inputs_label_autocomplete_and_error_link(scan, id_, name, type_, 
 def test_login_error_region_and_submit(scan):
     tag, a = _by_id(scan, "login-msg")
     assert a.get("role") == "alert"
-    form_tags = [(t, x) for t, x in scan.tags if t == "button" and x.get("type") == "submit"]
-    assert len(form_tags) == 1                                     # 제출 버튼은 로그인 폼 하나
+    login_form = re.search(r'<form id="login-form".*?</form>', HTML, re.S).group(0)
+    assert login_form.count('type="submit"') == 1                  # 로그인 폼 안 제출 버튼은 하나
     tag, back = _by_id(scan, "login-back")
     assert tag == "a" and back.get("href") == "#/" and "hidden" in back   # PUBLIC_READ=true 일 때만 JS 가 보임
 
@@ -238,3 +243,93 @@ def test_login_return_target_is_whitelisted():
     code = _code(STATIC / "js" / "app.js")
     assert "const safeReturn = (name) => (name in LOADERS ? name : \"\")" in code
     assert "location.href" not in code and "location.assign" not in code and "location.replace" not in code
+
+
+# ---------------------------------------------------------------- 5-c-1 X 계정 추가·관리 (정적)
+WRITE_ROUTER = (Path(__file__).parent.parent / "src" / "admin" / "write_router.py").read_text(encoding="utf-8")
+
+
+def server_error_codes() -> set[str]:
+    """write_router.py 의 _err(4xx/5xx, "code", ...) · _reject(..., 4xx/5xx, "code", ...) 에서 code 문자열 수집."""
+    calls = re.findall(r"_(?:err|reject)\((.*?)\)", WRITE_ROUTER, re.S)
+    return {m.group(2) for c in calls for m in [re.search(r"\b([45]\d\d),\s*\"([a-z_]+)\"", c)] if m}
+
+
+def manage_error_keys() -> set[str]:
+    code = _code(STATIC / "js" / "manage.js")
+    block = re.search(r"export const ERROR_MESSAGES = \{(.*?)\n\};", code, re.S)
+    assert block, "ERROR_MESSAGES 표를 못 찾음"
+    return set(re.findall(r"^\s{2}([a-z_]+):", block.group(1), re.M))
+
+
+def test_server_error_code_extraction_is_meaningful():
+    """정규식이 아무것도 못 잡고 '빈 집합 == 빈 집합' 으로 통과하지 않게."""
+    codes = server_error_codes()
+    assert len(codes) == 13
+    assert {"invalid_handle", "account_limit_reached", "x_api_error", "x_token_not_set",
+            "invalid_status", "target_not_found"} <= codes
+
+
+def test_manage_error_codes_match_write_router():
+    """화면 오류 문구 표 키 == 서버 detail.code 집합. 서버에 code 가 생기거나 빠지면 여기서 깨짐."""
+    assert manage_error_keys() == server_error_codes()
+
+
+def test_api_codes_option_reads_only_detail_code():
+    code = _code(STATIC / "js" / "api.js")
+    assert "codes = false" in code and "data.detail" in code and "d.code" in code
+    assert ".message" not in code                       # 서버 message 는 읽지 않음
+    assert "if (resp.status >= 500 && !codes) throw new LoadError();" in code
+
+
+def test_manage_uses_codes_for_writes_and_no_native_dialogs():
+    code = _code(STATIC / "js" / "manage.js")
+    assert "codes: true" in code
+    for bad in ("window.confirm", "confirm(\"", "alert(", "prompt(", ".message"):
+        assert bad not in code, bad
+    assert "showModal()" in code
+
+
+def test_confirm_dialog_accessible(scan):
+    dialogs = [a for t, a in scan.tags if t == "dialog"]
+    assert len(dialogs) == 1
+    d = dialogs[0]
+    assert d.get("aria-labelledby") in scan.ids and d.get("aria-describedby") in scan.ids
+    for id_ in ("confirm-ok", "confirm-cancel"):
+        tag, a = _by_id(scan, id_)
+        assert tag == "button" and a.get("type") == "button"
+
+
+def test_manage_busy_is_per_button():
+    """처리 중엔 누른 버튼 하나만 disabled + aria-busy, 끝나면 해제."""
+    code = _code(STATIC / "js" / "manage.js")
+    helper = re.search(r"async function withBusy\(btn, fn\) \{(.*?)\n\}", code, re.S)
+    assert helper
+    body = helper.group(1)
+    assert "btn.disabled = true" in body and 'btn.setAttribute("aria-busy", "true")' in body
+    assert "btn.disabled = false" in body and 'btn.removeAttribute("aria-busy")' in body
+    assert "finally" in body
+    for fn in ("setStatus", "doAdd", "saveNote", "confirmVerify"):
+        m = re.search(r"function " + fn + r"\(.*?\n\}", code, re.S)
+        assert m and "withBusy(btn" in m.group(0), fn
+
+
+def test_xadd_form_labelled_and_client_format_check(scan):
+    tag, a = _by_id(scan, "xadd-handle")
+    assert tag == "input" and "xadd-handle" in scan.label_for
+    assert "xadd-msg" in (a.get("aria-describedby") or "").split()
+    _, msg = _by_id(scan, "xadd-msg")
+    assert msg.get("role") == "status" or msg.get("aria-live")
+    code = _code(STATIC / "js" / "manage.js")
+    assert "const HANDLE_RE = /^@?[A-Za-z0-9_]{1,15}$/;" in code
+    # 서버와 같은 형식인지 (서버 정규식이 바뀌면 같이 깨짐)
+    assert "^[A-Za-z0-9_]{1,15}$" in WRITE_ROUTER
+
+
+def test_admin_only_controls_are_gated_by_role():
+    """추가·검증·일시정지·재개 버튼은 admin 일 때만 그림 (편의. 권한은 서버). 메모는 editor 이상 모두."""
+    code = _code(STATIC / "js" / "manage.js")
+    assert 'session.me.role === "admin"' in code
+    for label in ("검증", "일시정지", "재개"):
+        assert re.search(r'if \(admin && [^)]*\) add\("' + label + '"', code), label
+    assert re.search(r'^\s*add\("메모"', code, re.M)
