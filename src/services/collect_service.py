@@ -79,9 +79,10 @@ async def run_scrape_job(job_id: int) -> None:
             # 항목 단위로 건너뛴 것(KOPIS 상세 4xx 등) → 한 줄씩. 잡은 completed, 나머지 항목은 저장·가공
             skipped = getattr(collector, "skipped", [])
             for skip in skipped:
+                ref = skip["id"] if "id" in skip else skip["mt20id"]   # laftel: id, kopis: mt20id
                 await error_repository.record(
                     session, job_type=ErrorJobType.SCRAPE, job_id=job.id,
-                    error_type=f"item_http_{skip['status']}", message=f"{skip['mt20id']}: {skip['message']}",
+                    error_type=f"item_http_{skip['status']}", message=f"{ref}: {skip['message']}",
                 )
 
             job.total_count = len(result.items)

@@ -589,3 +589,53 @@ def test_run_kopis_too_many_skipped_fails_job(monkeypatch, fake_pipeline):
     [err] = st["errors"]
     assert err["error_type"] == "too_many_skipped"
     assert st["upserts"] == [] and st["processed"] == []
+
+
+# =====================================================================
+# 8) 라프텔 작품 404 / /404 리다이렉트: 건너뛴 작품은 scrape_error(원래 id + 최종 경로), 잡 completed, 커서는 지나감
+# =====================================================================
+def _laftel_pipeline(monkeypatch, st, ids, bad, batch_size):
+    from src.collectors.scraping.laftel import LaftelSitemapCollector
+    st["source"] = _cfg_source(f"laftel-r{next(_seq)}", batch_size=batch_size)
+    st["job"].target_id = 7
+    st["target"] = SimpleNamespace(id=7, is_verified=True, last_seen_external_id=None, last_crawled_at=None,
+                                   value="https://laftel.net/sitemaps/items.xml")
+    sitemap = ("<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">"
+               + "".join(f"<url><loc>https://laftel.net/item/{i}</loc></url>" for i in ids) + "</urlset>")
+    page = (FIXTURES / "laftel_item_48046.html").read_text(encoding="utf-8")
+
+    def handler(req):
+        if req.url.path == "/robots.txt":
+            return httpx.Response(404)
+        if req.url.path == "/sitemaps/items.xml":
+            return httpx.Response(200, content=sitemap.encode())
+        if req.url.path == "/404":
+            return httpx.Response(404)
+        if int(req.url.path.rsplit("/", 1)[-1]) in bad:
+            return httpx.Response(302, headers={"Location": "/404"})
+        return httpx.Response(200, text=page)
+
+    def build(source, target):
+        return LaftelSitemapCollector(
+            source, client=httpx.AsyncClient(transport=httpx.MockTransport(handler), follow_redirects=True))
+    monkeypatch.setattr(collect_service, "build_collector", build)
+    asyncio.run(collect_service.run_scrape_job(10))
+
+
+def test_run_laftel_records_skipped_and_cursor_passes(monkeypatch, fake_pipeline):
+    st = fake_pipeline
+    _laftel_pipeline(monkeypatch, st, [1, 2, 3], bad={3}, batch_size=100)    # 마지막 작품이 /404
+    assert st["finished"] == [("completed", None)]
+    [err] = st["errors"]
+    assert err["error_type"] == "item_http_404" and err["message"] == "3: /item/3 → 최종 경로 /404"
+    assert st["job"].error_count == 1
+    assert st["target"].last_seen_external_id == "3"                          # 건너뛴 작품을 지나감
+
+
+def test_run_laftel_too_many_skipped_fails_job_and_keeps_cursor(monkeypatch, fake_pipeline):
+    st = fake_pipeline
+    _laftel_pipeline(monkeypatch, st, list(range(1, 101)), bad=set(range(1, 22)), batch_size=100)   # 21 > max(20, 10)
+    assert st["finished"][0][0] == "failed"
+    [err] = st["errors"]
+    assert err["error_type"] == "too_many_skipped"
+    assert st["target"].last_seen_external_id is None and st["upserts"] == []
