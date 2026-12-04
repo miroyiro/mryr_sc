@@ -20,7 +20,13 @@ async def run_schedule(schedule_id: int) -> None:
         if source is None or not source.enabled:
             return
         if s.target_id:
-            targets = [await target_repository.get(session, s.target_id)]
+            # 대상 지정 스케줄도 소스 전체 스케줄과 같은 기준 (검증됨 + active). 아니면 이번 주기는 건너뜀.
+            # 한계: 이미 실행 중인 잡은 멈추지 않는다 (일시정지는 다음 실행부터 적용)
+            target = await target_repository.get(session, s.target_id)
+            targets = [target] if target_repository.is_collectable(target) else []
+            if not targets:
+                log.info("schedule %s: target %s not collectable (paused/broken/unverified/deleted) → skip",
+                         s.id, s.target_id)
         else:
             targets = await target_repository.list_collectable(session, source.id) or [None]
         job_ids = []

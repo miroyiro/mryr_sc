@@ -17,6 +17,9 @@ class CollectedItem:
     images: list[str] | None = None
     published_at: datetime | None = None
     raw_data: dict[str, Any] = field(default_factory=dict)
+    # 선택: url·title·content·published_at 말고도 '바뀌면 다시 가공'할 값 (예: TMDB 스트리밍 목록).
+    # None 이면 해시에 아무것도 더하지 않음 → 기존 소스의 raw_item.hash 는 그대로
+    fingerprint: Any = None
 
 
 @dataclass(slots=True)

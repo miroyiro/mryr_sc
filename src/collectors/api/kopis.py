@@ -1,21 +1,21 @@
+"""KOPIS 공연 컬렉터 (준현). 규약: KopisCollector(source, client=None) · collect(target, params) · aclose().
 
-import os
-import asyncio
+흐름: 31일 구간별 목록(afterdate 증분, shcate 장르) → 상세 → visit=Y(내한)만 → CollectedItem
+API 키: settings.KOPIS_API_KEY (SecretStr). URL 쿼리 service= 로 나가므로 실패 메시지는 base_api_collector 가 키 없이 만든다.
+DB 저장·이벤트 변환은 여기서 안 함 → collect_service(raw_item) · parsers/kopis_parser(event)
+"""
 import xml.etree.ElementTree as ET
+from datetime import datetime, timedelta
 
-from datetime import date, datetime, timedelta
-
-import httpx
-
-from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import BaseModel, Field, field_validator
-
-router = APIRouter(
-    prefix="/internal/kopis",
-    tags=["KOPIS"],
-)
+from src.collectors.base_api_collector import ApiError, BaseApiCollector, TooManySkipped
+from src.collectors.types import CollectedItem, CollectResult
+from src.config.settings import settings
+from src.models import ScrapeTarget
+from src.utils.time import KST
 
 BASE_URL = "http://www.kopis.or.kr/openApi/restful/pblprfr"
+# 사람이 보는 공연 상세 페이지 (event.source_url). mt20Id 하나만 (검색 상태 파라미터 붙이지 않음, 명주 확정)
+DETAIL_PAGE_URL = "https://kopis.or.kr/por/db/pblprfr/pblprfrView.do?mt20Id={mt20id}"
 
 ROWS = 100
 
@@ -23,42 +23,117 @@ ROWS = 100
 PAST_DAYS = 30
 FUTURE_DAYS = 365
 
-# KOPIS 상세 조회 요청 간 대기 시간
-REQUEST_DELAY = 0.2
+# params 없이(스케줄) 돌 때 기본값: 최근 7일 갱신분 · 대중음악만 (전 장르 전체면 상세 호출이 수천 번)
+DEFAULT_AFTERDATE_DAYS = 7
+DEFAULT_SHCATE = "CCCD"   # 대중음악 — 코드 확인 필요
 
-class KopisSyncRequest(BaseModel):
-    afterdate: str = Field(
-        description="증분 수집 기준일 (YYYYMMDD)"
-    )
-    shcate: str | None = None
+# 상세 조회 4xx: 그 공연만 건너뛰고(→ collect_service 가 scrape_error 에 한 줄씩) 나머지는 계속.
+# 401·403(키·권한)·429(재시도 소진한 호출 한도)는 모든 항목에 똑같이 걸리는 문제라 건너뛰지 않고 잡 실패.
+NO_SKIP_STATUS = frozenset({401, 403, 429})
+# 건너뛴 게 이보다 많으면(>) 잡 실패: 조용히 '완료'로 끝나며 대부분을 놓치는 것 방지
+MAX_SKIP_COUNT = 20        # 개수 — 넘는 순간 남은 상세 호출 없이 바로 중단
+MAX_SKIP_RATIO = 0.2       # 비율 — 상세를 다 돈 뒤 판정
+RATIO_MIN_TOTAL = 10       # 비율은 상세 조회가 이 건수 이상일 때만 (4건 중 1건 = 25% 처럼 소량에서 잡이 실패하는 것 방지)
+# 건수와 상관없이 상세를 전부 건너뛰면 실패 (소량이라 위 두 기준에 안 걸려도 '0건 완료'로 덮지 않음)
 
-    @field_validator("afterdate")
-    @classmethod
-    def validate_afterdate(cls, value):
+
+# 목록 호출 4xx 실패 메시지에 남길 요청 파라미터 — 화이트리스트. service(키)는 절대 넣지 않는다
+LIST_PARAM_KEYS = ("stdate", "eddate", "afterdate", "shcate", "cpage", "rows")
+ERROR_DETAIL_MAX = 200
+
+# 목록 호출 재시도: 06:00 스케줄에서 400 이 났다가 같은 요청 수동 재현은 성공 → 일시 오류로 보고 400 도 재시도.
+# 429·5xx·타임아웃은 base get() 이 원래 재시도. 총 3회(settings.HTTP_MAX_RETRIES), 대기 2s→5s, 대기 합 상한 15s.
+# 상세 호출은 제외 (상세 400 은 그 공연만 건너뜀, NO_SKIP_STATUS 참고). 401·403·404 등 나머지 4xx 는 재시도 안 함.
+LIST_RETRY_STATUS = frozenset({400})
+LIST_BACKOFF = (2, 5)
+LIST_MAX_TOTAL_WAIT = 15
+
+
+class KopisCollector(BaseApiCollector):
+    source_name = "kopis"
+    accept = "application/xml"
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # 건너뛴 상세 {mt20id, status, message(키 없는 path)} → collect_service 가 scrape_error 로 남김
+        self.skipped: list[dict] = []
+
+    @property
+    def api_key(self) -> str:
+        if settings.KOPIS_API_KEY is None or not settings.KOPIS_API_KEY.get_secret_value():
+            raise ApiError("KOPIS_API_KEY not set")
+        return settings.KOPIS_API_KEY.get_secret_value()
+
+    def error_detail(self, resp) -> str | None:
+        """KOPIS 에러 XML 에서 returncode·errmsg 만. 본문 원문은 안 남김, 키가 섞여 있으면 ***, 200자 제한.
+        XML 이 아니거나 두 태그가 다 없으면 None → 기존 메시지(경로 → 상태코드)만."""
         try:
-            datetime.strptime(value, "%Y%m%d")
-        except ValueError:
-            raise ValueError(
-                "afterdate must be a valid YYYYMMDD date"
-            )
+            root = ET.fromstring(resp.text)
+        except ET.ParseError:
+            return None
+        code, msg = root.findtext(".//returncode"), root.findtext(".//errmsg")
+        if code is None and msg is None:
+            return None
+        detail = f"returncode={(code or '').strip()}, errmsg={(msg or '').strip()}"
+        key = settings.KOPIS_API_KEY.get_secret_value() if settings.KOPIS_API_KEY else ""
+        if key:
+            detail = detail.replace(key, "***")
+        return detail[:ERROR_DETAIL_MAX]
 
-        return value
+    async def collect(self, target: ScrapeTarget | None, params: dict | None = None) -> CollectResult:
+        """POST /internal/kopis/sync {afterdate?, shcate?} 또는 스케줄(params 없음)."""
+        params = params or {}
+        afterdate = params.get("afterdate") or (
+            datetime.now(KST).date() - timedelta(days=DEFAULT_AFTERDATE_DAYS)
+        ).strftime("%Y%m%d")
+        shcate = params.get("shcate") or DEFAULT_SHCATE
 
+        # 날짜 구간 간 중복 공연 제거
+        performance_map: dict[str, dict] = {}
+        for period in get_search_periods():
+            for item in await self.fetch_all(stdate=period["stdate"], eddate=period["eddate"],
+                                             afterdate=afterdate, shcate=shcate):
+                if item.get("mt20id"):
+                    performance_map[item["mt20id"]] = item
 
-class KopisSyncResponse(BaseModel):
-    synced_count: int
-    new_ids: list[str]
+        details = []
+        total = len(performance_map)
+        for mt20id in performance_map:
+            try:
+                detail = await self.fetch_detail(mt20id)
+            except ApiError as exc:
+                if exc.status is None or not 400 <= exc.status < 500 or exc.status in NO_SKIP_STATUS:
+                    raise
+                self.skipped.append({"mt20id": mt20id, "status": exc.status, "message": str(exc)})
+                if len(self.skipped) > MAX_SKIP_COUNT:
+                    raise TooManySkipped(self._skip_summary(total)) from exc
+                continue
+            # 내한 공연만
+            if detail is not None and detail.get("visit") == "Y":
+                details.append(detail)
 
-class KopisCollector:
+        if total and len(self.skipped) == total:
+            raise TooManySkipped(self._skip_summary(total, all_skipped=True))
+        if total >= RATIO_MIN_TOTAL and len(self.skipped) / total > MAX_SKIP_RATIO:
+            raise TooManySkipped(self._skip_summary(total))
 
-    def __init__(self, api_key: str):
-        self.api_key = api_key
+        return CollectResult(items=[self.to_item(d) for d in details])
 
-        self.client = httpx.AsyncClient(
-            timeout=30.0,
-            headers={
-                "Accept": "application/xml",
-            },
+    def _skip_summary(self, total: int, all_skipped: bool = False) -> str:
+        head = ", ".join(f"{s['mt20id']}({s['status']})" for s in self.skipped[:5])
+        rule = ("전부 건너뜀" if all_skipped else
+                f"임계치(>{MAX_SKIP_COUNT}건 또는 >{MAX_SKIP_RATIO:.0%}, {RATIO_MIN_TOTAL}건 이상일 때) 초과")
+        return (f"kopis 상세 4xx 로 {len(self.skipped)}/{total}건 건너뜀 → {rule}: "
+                f"{head}{' …' if len(self.skipped) > 5 else ''}")
+
+    def to_item(self, detail: dict) -> CollectedItem:
+        """상세 1건 → raw_item 1건. 포스터는 raw_data 에만 (images 저장 X). 날짜·장소 해석은 kopis_parser."""
+        return CollectedItem(
+            external_id=detail["mt20id"],
+            url=DETAIL_PAGE_URL.format(mt20id=detail["mt20id"]),
+            title=detail.get("title"),
+            published_at=_parse_updated(detail.get("updated_at")),
+            raw_data=detail,
         )
 
     async def fetch_list(
@@ -109,12 +184,15 @@ class KopisCollector:
         if shcate:
             params["shcate"] = shcate
 
-        response = await self.client.get(
-            BASE_URL,
-            params=params,
-        )
-
-        response.raise_for_status()
+        try:
+            response = await self.get(BASE_URL, params=params, retry_status=LIST_RETRY_STATUS,
+                                      backoff=LIST_BACKOFF, max_total_wait=LIST_MAX_TOTAL_WAIT)
+        except ApiError as exc:
+            if exc.status is None or not 400 <= exc.status < 500:
+                raise
+            # 어떤 조건으로 불렀다가 거절됐는지 — 화이트리스트 키만 (service 제외)
+            shown = " ".join(f"{k}={params[k]}" for k in LIST_PARAM_KEYS if k in params)
+            raise ApiError(f"{exc} [params: {shown}]", exc.status, exc.detail) from exc
 
         return self.parse_list(response.text)
 
@@ -152,14 +230,12 @@ class KopisCollector:
     async def fetch_detail(self, mt20id: str):
         """KOPIS 공연 상세 정보 조회."""
 
-        response = await self.client.get(
+        response = await self.get(
             f"{BASE_URL}/{mt20id}",
             params={
                 "service": self.api_key,
             },
         )
-
-        response.raise_for_status()
 
         return self.parse_detail(response.text)
 
@@ -229,13 +305,10 @@ class KopisCollector:
 
         return result
 
-    async def close(self):
-        await self.client.aclose()
-
 def get_search_periods():
     """KOPIS 조회 기간을 31일 단위로 분리."""
 
-    today = date.today()
+    today = datetime.now(KST).date()
 
     start_date = today - timedelta(days=PAST_DAYS)
     end_date = today + timedelta(days=FUTURE_DAYS)
@@ -260,179 +333,11 @@ def get_search_periods():
 
     return periods
 
-def get_event_repository():
-    raise NotImplementedError(
-        "event repository를 연결해야 합니다."
-    )
 
-
-def get_artist_repository():
-    raise NotImplementedError(
-        "artist repository를 연결해야 합니다."
-    )
-
-
-def get_kopis_api_key():
-    api_key = os.getenv("KOPIS_API_KEY")
-
-    if not api_key:
-        raise HTTPException(
-            status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail="KOPIS API key is not configured",
-        )
-
-    return api_key
-
-async def sync_kopis(
-    afterdate: str,
-    shcate: str | None,
-    api_key: str,
-    event_repository,
-    artist_repository,
-):
-    """KOPIS 내한 공연 증분 동기화."""
-
-    collector = KopisCollector(api_key)
-
+def _parse_updated(value: str | None) -> datetime | None:
+    """updatedate '2026-11-24 15:00:03.04272'(소수 초 자릿수 일정치 않음, 2026-11-24 실제 응답) → KST datetime.
+    바뀌면 raw_item hash 가 달라져 재가공됨."""
     try:
-        periods = get_search_periods()
-
-        performance_map = {}
-
-        for period in periods:
-
-            items = await collector.fetch_all(
-                stdate=period["stdate"],
-                eddate=period["eddate"],
-                afterdate=afterdate,
-                shcate=shcate,
-            )
-
-            # 날짜 구간 간 중복 공연 제거
-            for item in items:
-                mt20id = item.get("mt20id")
-
-                if mt20id:
-                    performance_map[mt20id] = item
-
-        synced_count = 0
-        new_ids = []
-
-        for mt20id in performance_map:
-
-            detail = await collector.fetch_detail(mt20id)
-
-            if detail is None:
-                continue
-
-            # 내한 공연만 처리
-            if detail.get("visit") != "Y":
-                continue
-
-            cast = detail.get("cast")
-
-            artist_id = None
-
-            if cast:
-                artist = await artist_repository.find_kopis_artist(
-                    cast
-                )
-
-                if artist is not None:
-                    artist_id = artist["artist_id"]
-
-            event_data = {
-                "artist_id": artist_id,
-
-                "title": detail["title"],
-                "start_date": detail["start_date"],
-                "end_date": detail["end_date"],
-
-                "venue": detail["venue"],
-                "venue_id": detail["venue_id"],
-
-                "poster_url": detail["poster_url"],
-                "area": detail["area"],
-
-                "cast": cast,
-                "genre_name": detail["genre_name"],
-
-                "schedule": detail["schedule"],
-                "ticket_price": detail["ticket_price"],
-                "booking_sites": detail["booking_sites"],
-
-                "category": "jpop",
-                "type": "concert",
-
-                "source": "kopis",
-                "source_id": mt20id,
-
-                "is_international": True,
-            }
-
-            is_new = await event_repository.upsert_kopis_event(
-                event_data
-            )
-
-            synced_count += 1
-
-            if is_new:
-                new_ids.append(mt20id)
-
-            # API 요청 간 대기
-            await asyncio.sleep(REQUEST_DELAY)
-
-        return {
-            "synced_count": synced_count,
-            "new_ids": new_ids,
-        }
-
-    finally:
-        await collector.close()
-
-@router.post(
-    "/sync",
-    response_model=KopisSyncResponse,
-)
-async def sync_kopis_endpoint(
-    request: KopisSyncRequest,
-    api_key: str = Depends(get_kopis_api_key),
-    event_repository=Depends(get_event_repository),
-    artist_repository=Depends(get_artist_repository),
-):
-    """POST /internal/kopis/sync"""
-
-    try:
-        result = await sync_kopis(
-            afterdate=request.afterdate,
-            shcate=request.shcate,
-            api_key=api_key,
-            event_repository=event_repository,
-            artist_repository=artist_repository,
-        )
-
-        return result
-
-    except httpx.HTTPStatusError as error:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="KOPIS API returned an error",
-        )
-
-    except httpx.HTTPError:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="KOPIS API connection failed",
-        )
-
-    except ET.ParseError:
-        raise HTTPException(
-            status_code=status.HTTP_502_BAD_GATEWAY,
-            detail="KOPIS XML parsing failed",
-        )
-
-    except ValueError as error:
-        raise HTTPException(
-            status_code=status.HTTP_400_BAD_REQUEST,
-            detail=str(error),
-        )
+        return datetime.fromisoformat(value.strip()).replace(tzinfo=KST) if value else None
+    except ValueError:
+        return None

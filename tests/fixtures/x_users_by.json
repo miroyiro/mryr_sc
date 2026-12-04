@@ -1,0 +1,9 @@
+{
+  "_note": "11/29 실응답에서 id·username 만 옮김, name 등 다른 필드와 errors 형태는 확인 안 됨",
+  "data": [
+    {"id": "361721100", "username": "ANIPLUSTV"},
+    {"id": "1600404621230428160", "username": "daewonmedia_tv"},
+    {"id": "1398096844660506624", "username": "mcastle_kr"},
+    {"id": "2673587690", "username": "Laftel_net"}
+  ]
+}

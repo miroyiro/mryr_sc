@@ -22,6 +22,12 @@ class SeasonSyncRequest(BaseModel):
     season_year: int | None = Field(None, ge=1990, le=2100)
 
 
+class TmdbSyncRequest(BaseModel):
+    """items 는 받지 않는다 (scrape_job.target 500자 제한) → 실행 시점에 최근 애니시아 작품으로 만듦."""
+    limit: int | None = Field(None, ge=1, le=50, description="이번에 조회할 작품 수. 생략 시 config.batch_size")
+    region: str | None = Field(None, pattern=r"^[A-Z]{2}$", description="watch/providers 지역. 생략 시 KR")
+
+
 class SyncQueuedOut(BaseModel):
     source: str
     job_ids: list[int]

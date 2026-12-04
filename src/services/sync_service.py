@@ -11,8 +11,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from src.models.enums import TargetType
 from src.repositories import job_repository, source_repository, target_repository
-
-PARAMS_PREFIX = "params:"
+from src.schemas.job import PARAMS_PREFIX
 
 
 class SourceNotFound(LookupError):
