@@ -12,6 +12,7 @@
 """
 import logging
 import time
+from datetime import date
 
 from src.clients.backend_client import get_backend
 from src.config.database import SessionLocal
@@ -100,6 +101,7 @@ async def run_process_for_scrape_job(scrape_job_id: int) -> int:
         parser = PARSERS.get(source.name)
         matcher = await get_matcher()
         rules, catalog = _kopis_context(matcher) if source.name == "kopis" else (None, {})
+        kopis_today = _kopis_today() if source.name == "kopis" else None
         raws = await raw_item_repository.list_for_job(session, scrape_job_id)
         pjob.total_count = len(raws)
         to_publish: list[int] = []
@@ -119,7 +121,8 @@ async def run_process_for_scrape_job(scrape_job_id: int) -> int:
                     if cand:
                         setattr(parsed, f"{cand.kind}_id", cand.id)
                         parsed.confidence = round(cand.score, 2)
-                kopis_ok = _kopis_gate(parsed, raw, source, rules, catalog) if source.name == "kopis" else False
+                kopis_ok = (_kopis_gate(parsed, raw, source, rules, catalog, kopis_today)
+                            if source.name == "kopis" else False)
                 # SAVEPOINT: 한 건이 DB 제약(CHECK 등)에 걸려도 트랜잭션 전체가 aborted 되지 않게
                 # (PostgreSQL 은 에러 난 트랜잭션에서 ROLLBACK 전까지 다음 쿼리를 전부 거부함)
                 async with session.begin_nested():
@@ -153,6 +156,11 @@ async def run_process_for_scrape_job(scrape_job_id: int) -> int:
     return pjob.id
 
 
+def _kopis_today() -> date:
+    """게시 직전 종료일 검사의 기준일 (KST 오늘). 테스트에서 바꿔 끼워 고정."""
+    return now_kst().date()
+
+
 def _kopis_context(matcher: NameMatcher) -> tuple[kopis_rules.KopisRules | None, dict[str, set[int]]]:
     """명단 로드 + 카탈로그 이름 색인. 명단이 잘못되면(충돌 등) None → 이번 가공에서 kopis 자동 게시 0건."""
     try:
@@ -163,8 +171,10 @@ def _kopis_context(matcher: NameMatcher) -> tuple[kopis_rules.KopisRules | None,
     return rules, kopis_rules.catalog_index(matcher.names)
 
 
-def _kopis_gate(parsed, raw, source, rules: kopis_rules.KopisRules | None, catalog: dict[str, set[int]]) -> bool:
-    """kopis 1건 자동 게시 여부. target_auto + artist_id 확정 + can_auto_publish 통과일 때만 True.
+def _kopis_gate(parsed, raw, source, rules: kopis_rules.KopisRules | None, catalog: dict[str, set[int]],
+                today: date) -> bool:
+    """kopis 1건 자동 게시 여부. target_auto + 종료일 ≥ 오늘 + artist_id 확정 + can_auto_publish 통과일 때만 True.
+    종료일 없음·형식 이상(end_date_invalid)·지남(ended) 이면 pending 유지 + 사유 로그.
     확정되면 parsed.artist_id 를 카탈로그 id 로 바꾸고 confidence=1.0. 그 밖엔 상태를 건드리지 않음 (pending)."""
     rd = raw.raw_data or {}
     if rules is None:
@@ -174,7 +184,10 @@ def _kopis_gate(parsed, raw, source, rules: kopis_rules.KopisRules | None, catal
                            fuzzy_candidate=bool(parsed.artist_id or parsed.anime_id))
     reasons = list(d.reasons)
     ok = False
-    if d.kind == "target_auto":
+    end_why = kopis_rules.end_date_reason(rd, today)
+    if d.kind == "target_auto" and end_why:
+        reasons.append(end_why)
+    elif d.kind == "target_auto":
         artist_id, why = kopis_rules.resolve_artist_id(d.target, catalog)
         if artist_id is None:
             reasons.append(why)

@@ -276,10 +276,19 @@ def test_all_skipped_fails_even_small_batch(monkeypatch, n):
     assert len(calls) == n
 
 
-def test_all_but_one_skipped_small_batch_passes(monkeypatch):
-    c, out, _ = _threshold(monkeypatch, 9, 8)                              # 9건 중 8건 — 1건은 받았으니 통과
-    assert not isinstance(out, Exception), out
-    assert len(c.skipped) == 8 and len(out.items) == 1
+def test_majority_skipped_small_batch_fails(monkeypatch):
+    # (a) 변경: 10건 미만에선 비율 대신 '과반 건너뜀'이면 실패 (예전엔 9건 중 8건도 통과)
+    from src.collectors.api import kopis
+    _, out, _ = _threshold(monkeypatch, 9, 8)
+    assert isinstance(out, kopis.TooManySkipped), out
+
+
+@pytest.mark.parametrize("n, k, fails", [(8, 4, False), (8, 5, True), (9, 4, False), (9, 5, True), (3, 2, True),
+                                         (3, 1, False)])
+def test_small_batch_majority_rule(monkeypatch, n, k, fails):
+    from src.collectors.api import kopis
+    _, out, _ = _threshold(monkeypatch, n, k)
+    assert isinstance(out, kopis.TooManySkipped) is fails, out
 
 
 def test_no_details_is_not_all_skipped(monkeypatch):
@@ -379,11 +388,12 @@ def test_list_retry_stops_at_wait_budget(monkeypatch):
     assert calls == 2 and sleeps == [2]
 
 
-def test_detail_400_not_retried(monkeypatch):
+def test_detail_400_retried_twice(monkeypatch):
+    # (c) 변경: 상세 400 도 재시도 (총 3회, 2s→5s)
     from src.collectors.base_api_collector import ApiError
     out, calls, sleeps = _list_run(monkeypatch, [400, 400, 400], call=lambda c: c.fetch_detail("PF1"))
     assert isinstance(out, ApiError) and out.status == 400
-    assert calls == 1 and sleeps == []
+    assert calls == 3 and sleeps == [2, 5]
 
 
 def test_list_retry_log_has_no_key(monkeypatch, caplog):
@@ -431,3 +441,240 @@ def test_collect_chunk_failure_is_all_or_nothing(monkeypatch):
     out = asyncio.run(run())
     assert isinstance(out, ApiError) and out.status == 400
     assert len(stdates) == 2 and detail_calls == []
+
+
+# =====================================================================
+# ② 진행중·진행예정만 (기준일 2026-12-02 고정) — 실패 케이스 먼저
+# =====================================================================
+from datetime import date  # noqa: E402
+
+TODAY = date(2026, 12, 2)
+
+
+@pytest.mark.parametrize("end, state, expected", [
+    ("2026.12.01", "공연완료", "ended"),        # 어제 종료
+    ("2026.12.01", "공연중", "ended"),          # 어제 종료 (상태가 틀려도 종료일 우선)
+    ("2026.12.02", "공연중", "keep"),           # 오늘 종료 → 포함
+    ("2026.12.03", "공연예정", "keep"),         # 내일 시작·종료
+    ("2027.03.31", "공연중", "keep"),           # 진행중 장기공연
+    (None, "공연예정", "keep_unknown"),         # 종료일 없음 → 수집
+    ("", "", "keep_unknown"),
+    ("2026-12-05", "공연예정", "keep_unknown"), # 형식 이상 → 수집
+    ("미정", None, "keep_unknown"),
+    (None, "공연완료", "ended"),                # 종료일 없음 + 공연완료 → 상태 보조로 제외
+    ("2026.12.10", "공연완료", "keep"),         # 종료일 ≥ 오늘 + 공연완료 → 종료일 우선(경고)
+])
+def test_classify_period(end, state, expected):
+    from src.collectors.api.kopis import classify_period
+    item = {"mt20id": "PF1", "end_date": end, "performance_status": state}
+    assert classify_period(item, TODAY) == expected
+
+
+def test_conflicting_state_logs_warning(caplog):
+    from src.collectors.api.kopis import classify_period
+    caplog.set_level("WARNING")
+    classify_period({"mt20id": "PF9", "end_date": "2026.12.10", "performance_status": "공연완료"}, TODAY)
+    assert "PF9" in caplog.text and "종료일 따름" in caplog.text
+
+
+def _dated_list_xml(rows):
+    def db(r):
+        end = f"<prfpdto>{r['end']}</prfpdto>" if r.get("end") is not None else ""
+        state = f"<prfstate>{r['state']}</prfstate>" if r.get("state") else ""
+        return f"<db><mt20id>{r['id']}</mt20id><prfnm>t{r['id']}</prfnm>{end}{state}</db>"
+    return "<dbs>" + "".join(db(r) for r in rows) + "</dbs>"
+
+
+def _collect_dated(monkeypatch, rows, *, as_of=TODAY, params=None, detail_status=None):
+    """목록 = rows (첫 구간 요청에만 응답, 나머지 구간은 빈 목록) → (collector, 결과, 상세 호출 id, 목록 요청 stdate 들)."""
+    monkeypatch.setattr(settings, "KOPIS_API_KEY", SecretStr(SKIP_KEY))
+    monkeypatch.setattr(settings, "HTTP_MAX_RETRIES", 3)
+
+    async def _no_sleep(_):
+        return None
+    monkeypatch.setattr(base_api_collector, "_sleep", _no_sleep)
+    stdates, detail_calls, list_queries = [], [], []
+
+    def handler(req):
+        if req.url.path.endswith("/pblprfr"):
+            sd = req.url.params["stdate"]
+            stdates.append((sd, req.url.params["eddate"]))
+            list_queries.append(dict(req.url.params))
+            return httpx.Response(200, text=_dated_list_xml(rows) if len(stdates) == 1 else "<dbs></dbs>")
+        mt20id = req.url.path.rsplit("/", 1)[-1]
+        detail_calls.append(mt20id)
+        status = detail_status(mt20id, detail_calls.count(mt20id)) if detail_status else None
+        return httpx.Response(status) if status else httpx.Response(200, text=_detail_xml(mt20id))
+
+    source = SimpleNamespace(name=f"kopis-dated{next(_skip_seq)}", base_url=None,
+                             cfg=lambda k, d=None: {"delay_ms": 0}.get(k, d))
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            c = KopisCollector(source, client=client)
+            c.as_of = as_of
+            c.list_queries = list_queries   # 목록 요청 쿼리 (afterdate 전송 여부 검증용)
+            try:
+                return c, await c.collect(None, {"afterdate": "20261101", **(params or {})})
+            except Exception as exc:   # noqa: BLE001
+                return c, exc
+
+    c, out = asyncio.run(run())
+    return c, out, detail_calls, stdates
+
+
+DATED_ROWS = [
+    {"id": "YESTERDAY", "end": "2026.12.01", "state": "공연완료"},
+    {"id": "TODAYEND", "end": "2026.12.02", "state": "공연중"},
+    {"id": "TOMORROW", "end": "2026.12.03", "state": "공연예정"},
+    {"id": "LONGRUN", "end": "2027.03.31", "state": "공연중"},
+    {"id": "NOEND", "end": None, "state": "공연예정"},
+    {"id": "BADEND", "end": "2026-12-05", "state": "공연예정"},
+    {"id": "DONENOEND", "end": None, "state": "공연완료"},
+]
+
+
+def test_ended_performances_get_no_detail_call(monkeypatch):
+    c, out, calls, _ = _collect_dated(monkeypatch, DATED_ROWS)
+    assert not isinstance(out, Exception), out
+    assert set(calls) == {"TODAYEND", "TOMORROW", "LONGRUN", "NOEND", "BADEND"}
+    assert "YESTERDAY" not in calls and "DONENOEND" not in calls
+    assert c.period_stats == {"listed": 7, "ended": 2, "unknown": 2, "detail": 5}
+
+
+def test_as_of_changes_result(monkeypatch):
+    _, _, calls, _ = _collect_dated(monkeypatch, DATED_ROWS, as_of=date(2026, 12, 3))
+    assert "TODAYEND" not in calls and "TOMORROW" in calls          # 기준일 하루 뒤 → 어제 종료가 됨
+
+
+def test_filter_log_line(monkeypatch, caplog):
+    caplog.set_level("INFO")
+    _collect_dated(monkeypatch, DATED_ROWS)
+    assert "목록 7건 → 종료 제외 2, 종료일 불명 2, 상세 5" in caplog.text
+
+
+def test_skip_ratio_denominator_is_after_filter(monkeypatch):
+    # 상세 대상 5건 중 3건 4xx → 과반(소량 규칙) → 실패. 목록 7건 기준이면 3/7 로 통과했을 것
+    from src.collectors.api import kopis
+    bad = {"TODAYEND", "TOMORROW", "LONGRUN"}
+    _, out, _, _ = _collect_dated(monkeypatch, DATED_ROWS, detail_status=lambda m, n: 404 if m in bad else None)
+    assert isinstance(out, kopis.TooManySkipped), out
+    assert "3/5" in str(out)
+
+
+def test_get_search_periods_uses_injected_today():
+    from src.collectors.api.kopis import get_search_periods
+    periods = get_search_periods(TODAY)
+    assert len(periods) == 13
+    assert periods[0]["stdate"] == "20261102" and periods[-1]["eddate"] == "20271202"
+
+
+def test_period_window_option(monkeypatch):
+    _, out, _, stdates = _collect_dated(monkeypatch, DATED_ROWS,
+                                        params={"period_from": "20261201", "period_to": "20270215"})
+    assert not isinstance(out, Exception), out
+    assert stdates == [("20261201", "20261231"), ("20270101", "20270131"), ("20270201", "20270215")]
+
+
+@pytest.mark.parametrize("kw", [{"period_from": "20270301", "period_to": "20270201"},
+                                {"period_from": "2027-03-01"}])
+def test_period_window_invalid_fails_before_requests(kw):
+    from src.collectors.api.kopis import get_search_periods
+    with pytest.raises(ValueError):
+        get_search_periods(TODAY, **kw)
+
+
+@pytest.mark.parametrize("body", [{"period_from": "20270301", "period_to": "20270201"},
+                                  {"period_from": "20271340"}, {"period_to": "2027-02-01"}])
+def test_sync_schema_rejects_bad_period(body):
+    from pydantic import ValidationError
+    from src.schemas.sync import KopisSyncRequest
+    with pytest.raises(ValidationError):
+        KopisSyncRequest(**body)
+
+
+def test_sync_schema_accepts_period():
+    from src.schemas.sync import KopisSyncRequest
+    b = KopisSyncRequest(afterdate="20200101", period_from="20261201", period_to="20270131")
+    assert b.period_from == "20261201"
+
+
+# ---------- afterdate 의미 · full(구간별 1회 백필) ----------
+def test_full_sends_no_afterdate(monkeypatch):
+    c, out, _, stdates = _collect_dated(monkeypatch, DATED_ROWS, params={
+        "full": True, "afterdate": None, "period_from": "20261201", "period_to": "20270131"})
+    assert not isinstance(out, Exception), out
+    assert len(stdates) == 2 and all("afterdate" not in q for q in c.list_queries)
+
+
+def test_default_keeps_seven_day_afterdate(monkeypatch):
+    c, out, _, _ = _collect_dated(monkeypatch, DATED_ROWS, params={"afterdate": None})   # as_of = 2026-12-02
+    assert not isinstance(out, Exception), out
+    assert c.list_queries and all(q["afterdate"] == "20261125" for q in c.list_queries)
+
+
+def test_explicit_afterdate_passes_through_when_not_full(monkeypatch):
+    c, out, _, _ = _collect_dated(monkeypatch, DATED_ROWS, params={"full": False})   # 기본 헬퍼 afterdate=20261101
+    assert not isinstance(out, Exception), out
+    assert all(q["afterdate"] == "20261101" for q in c.list_queries)
+
+
+def test_full_with_afterdate_rejected_by_collector_before_requests(monkeypatch):
+    c, out, _, stdates = _collect_dated(monkeypatch, DATED_ROWS, params={"full": True})   # 헬퍼 기본 afterdate 가 같이 감
+    assert isinstance(out, ValueError) and stdates == []
+
+
+def test_sync_schema_full_default_false_and_combos():
+    from pydantic import ValidationError
+    from src.schemas.sync import KopisSyncRequest
+    assert KopisSyncRequest().full is False and KopisSyncRequest().model_dump()["full"] is False
+    assert KopisSyncRequest(full=True, period_from="20261201", period_to="20261231").full is True
+    assert KopisSyncRequest(afterdate="20261101").full is False
+    with pytest.raises(ValidationError):
+        KopisSyncRequest(full=True, afterdate="20261101")
+
+
+def test_detail_retry_log_has_no_key(monkeypatch, caplog):
+    caplog.set_level("WARNING")
+    c, out, calls, _ = _collect_dated(
+        monkeypatch, [{"id": "PFA", "end": "2027.01.01"}, {"id": "PFB", "end": "2027.01.01"}],
+        detail_status=lambda m, n: 400 if (m == "PFA" and n <= 2) else None)
+    assert not isinstance(out, Exception), out
+    assert calls.count("PFA") == 3
+    assert "attempt 1/3 failed, retry in 2s" in caplog.text and "attempt 2/3 failed, retry in 5s" in caplog.text
+    assert SKIP_KEY not in caplog.text and "service=" not in caplog.text
+
+
+# ---------- (c) 상세 400 재시도 · 잡 예산 ----------
+def test_detail_400_then_success_is_not_skipped(monkeypatch):
+    c, out, calls, _ = _collect_dated(
+        monkeypatch, [{"id": "PFA", "end": "2027.01.01"}, {"id": "PFB", "end": "2027.01.01"}],
+        detail_status=lambda m, n: 400 if (m == "PFA" and n == 1) else None)
+    assert not isinstance(out, Exception), out
+    assert c.skipped == [] and calls.count("PFA") == 2
+    assert {i.external_id for i in out.items} == {"PFA", "PFB"}
+
+
+def test_detail_retry_budget_then_no_more_waits(monkeypatch):
+    from src.collectors.api import kopis
+    monkeypatch.setattr(kopis, "DETAIL_RETRY_BUDGET_SEC", 7)          # 한 건(2+5)만 재시도할 예산
+    rows = [{"id": f"PF{i}", "end": "2027.01.01"} for i in range(12)]
+    bad = {"PF0", "PF1"}
+    c, out, calls, _ = _collect_dated(monkeypatch, rows, detail_status=lambda m, n: 400 if m in bad else None)
+    assert not isinstance(out, Exception), out
+    assert calls.count("PF0") == 3 and calls.count("PF1") == 1         # 예산 소진 뒤엔 재시도 없이 바로 건너뜀
+    assert c.detail_retry_waited == 7 and len(c.skipped) == 2
+
+
+def test_detail_404_still_not_retried(monkeypatch):
+    c, out, calls, _ = _collect_dated(
+        monkeypatch, [{"id": f"PF{i}", "end": "2027.01.01"} for i in range(12)],
+        detail_status=lambda m, n: 404 if m == "PF0" else None)
+    assert calls.count("PF0") == 1 and len(c.skipped) == 1
+
+
+# ---------- (b) 절대 상한은 상세 건수에 비례 ----------
+@pytest.mark.parametrize("total, limit", [(0, 20), (100, 20), (1000, 20), (1001, 21), (2000, 40)])
+def test_skip_limit_scales(total, limit):
+    from src.collectors.api.kopis import skip_limit
+    assert skip_limit(total) == limit

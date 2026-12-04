@@ -5,7 +5,8 @@
   (로컬 개발 DB)              python -m scripts.dump_kopis_visit --all --limit 50
   -T = TTY 끄기 → 줄바꿈이 CRLF 로 바뀌거나 색상 코드가 섞이지 않음.
 
-출력: stdout, UTF-8 CSV, 헤더 고정 mt20id,title,cast,visit,genre_name,start_date (없는 값은 빈 칸). 진행 메시지는 stderr.
+출력: stdout, UTF-8 CSV, 헤더 고정 mt20id,title,cast,visit,genre_name,start_date,end_date (없는 값은 빈 칸). 진행 메시지는 stderr.
+  --as-of YYYYMMDD: 종료일 ≥ 그날인 공연만 (진행중·진행예정). 종료일이 없거나 형식이 이상한 행은 남김(end_date 칸으로 구분)
   - 열은 화이트리스트만: url·poster_url·booking_sites(예매처 URL)·그 밖의 raw_data 필드는 절대 안 나감
   - 결과는 그대로 python -m scripts.check_kopis_targets kopis_visit.csv 에 넣을 수 있음
 DB 쓰기 없음: 트랜잭션을 READ ONLY 로 연 뒤 SELECT 만 하고 rollback (commit 안 함).
@@ -15,14 +16,16 @@ import asyncio
 import csv
 import sys
 from collections.abc import Iterable
+from datetime import date, datetime
 from typing import Any, TextIO
 
 from sqlalchemy import select, text
 
 from src.models import RawItem, ScrapeSource
+from src.parsers.kopis_parser import parse_kopis_date
 
-COLUMNS = ("mt20id", "title", "cast", "visit", "genre_name", "start_date")
-RAW_KEYS = ("cast", "visit", "genre_name", "start_date")   # raw_data 에서 꺼내는 키 (kopis.parse_detail 결과)
+COLUMNS = ("mt20id", "title", "cast", "visit", "genre_name", "start_date", "end_date")
+RAW_KEYS = ("cast", "visit", "genre_name", "start_date", "end_date")   # raw_data 에서 꺼내는 키 (kopis.parse_detail 결과)
 SOURCE_NAME = "kopis"
 
 
@@ -38,10 +41,13 @@ def to_row(external_id: str | None, title: str | None, raw_data: dict | None) ->
     return row
 
 
-def select_rows(records: Iterable[tuple], *, visit: str | None, limit: int | None) -> list[dict[str, str]]:
+def select_rows(records: Iterable[tuple], *, visit: str | None, limit: int | None,
+                as_of: date | None = None) -> list[dict[str, str]]:
     rows = [to_row(ext, title, rd) for ext, title, rd in records]
     if visit is not None:
         rows = [r for r in rows if r["visit"] == visit]
+    if as_of is not None:   # 종료일 불명 행은 남김 (수집 규칙과 같음: 불명은 수집, 자동 게시만 막힘)
+        rows = [r for r in rows if (end := parse_kopis_date(r["end_date"])) is None or end >= as_of]
     rows.sort(key=lambda r: (r["start_date"] or "9999", r["mt20id"]))   # '2027.01.14' 형식은 문자열 정렬 = 날짜 정렬
     return rows[:limit] if limit else rows
 
@@ -66,16 +72,24 @@ async def fetch_records(session) -> list[tuple]:
     return [tuple(r) for r in (await session.execute(stmt)).all()]
 
 
-async def dump(session_factory, out: TextIO, *, visit: str | None, limit: int | None, bom: bool) -> int:
+async def dump(session_factory, out: TextIO, *, visit: str | None, limit: int | None, bom: bool,
+               as_of: date | None = None) -> int:
     async with session_factory() as session:
         try:
             records = await fetch_records(session)
         finally:
             await session.rollback()   # 쓰기 없음 — 열린 읽기 트랜잭션만 닫음
-    rows = select_rows(records, visit=visit, limit=limit)
+    rows = select_rows(records, visit=visit, limit=limit, as_of=as_of)
     write_csv(rows, out, bom=bom)
     print(f"kopis raw {len(records)}건 중 {len(rows)}건 출력", file=sys.stderr)
     return len(rows)
+
+
+def _as_of(value: str) -> date:
+    try:
+        return datetime.strptime(value, "%Y%m%d").date()
+    except ValueError as exc:
+        raise argparse.ArgumentTypeError(f"YYYYMMDD 형식이 아님: {value}") from exc
 
 
 def main(argv=None) -> int:
@@ -84,6 +98,7 @@ def main(argv=None) -> int:
     ap.add_argument("--all", action="store_true", help="visit 필터 없이 전부")
     ap.add_argument("--limit", type=int, default=None)
     ap.add_argument("--bom", action="store_true", help="UTF-8 BOM 추가 (엑셀용)")
+    ap.add_argument("--as-of", type=_as_of, default=None, help="YYYYMMDD — 종료일 ≥ 이 날짜만 (종료일 불명은 포함)")
     args = ap.parse_args(argv)
 
     from src.config.database import SessionLocal, engine   # DB 연결은 실제 실행할 때만
@@ -91,7 +106,7 @@ def main(argv=None) -> int:
     async def run():
         try:
             return await dump(SessionLocal, sys.stdout, visit=None if args.all else args.visit,
-                              limit=args.limit, bom=args.bom)
+                              limit=args.limit, bom=args.bom, as_of=args.as_of)
         finally:
             await engine.dispose()
 

@@ -5,6 +5,7 @@ DB·네트워크 없음 (repository·publish 를 가짜로 바꿔 끼움).
 """
 import asyncio
 import json
+from datetime import date
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -201,10 +202,16 @@ class FakeSession:
         return FakeSession()
 
 
-def _raw(i, title, cast, *, visit="Y"):
-    return SimpleNamespace(id=i, title=title, external_id=f"PF{i:06d}", url=f"https://kopis.or.kr/x/{i}",
-                           raw_data={"title": title, "cast": cast, "visit": visit,
-                                     "start_date": "2027.01.14", "end_date": "2027.01.15", "venue": "KSPO DOME"})
+GATE_TODAY = date(2026, 12, 2)
+_KEEP = object()
+
+
+def _raw(i, title, cast, *, visit="Y", start="2027.01.14", end=_KEEP):
+    rd = {"title": title, "cast": cast, "visit": visit, "start_date": start, "venue": "KSPO DOME",
+          "end_date": "2027.01.15" if end is _KEEP else end}
+    if rd["end_date"] is None:
+        del rd["end_date"]
+    return SimpleNamespace(id=i, title=title, external_id=f"PF{i:06d}", url=f"https://kopis.or.kr/x/{i}", raw_data=rd)
 
 
 @pytest.fixture
@@ -243,6 +250,7 @@ def pipeline(monkeypatch):
 
     monkeypatch.setattr(process_service, "SessionLocal", lambda: FakeSession())
     monkeypatch.setattr(process_service, "get_matcher", get_matcher)
+    monkeypatch.setattr(process_service, "_kopis_today", lambda: GATE_TODAY)   # 게시 직전 종료일 기준일 고정
     monkeypatch.setattr(job_repository, "create_process_job", create)
     monkeypatch.setattr(job_repository, "get_scrape_job", get_job)
     monkeypatch.setattr(source_repository, "get", get_source)
@@ -429,3 +437,39 @@ def test_pf302829_none_because_not_in_list_but_title_boundary_works():
     assert decide(title, cast, rules=RULES).kind == "none"            # 명단에 없음 (버그 아님)
     hyp = _rules(_t("ナナヲアカリ", "NANAOAKARI", "나나오아카리"))
     assert decide(title, cast, rules=hyp).kind == "target_auto"      # 명단에 있으면 제목 경계로 일치
+
+
+
+# =====================================================================
+# ② 게시 직전 종료일 검사 (기준일 2026-12-02) — 실패 케이스 먼저
+# =====================================================================
+@pytest.mark.parametrize("start, end, reason", [
+    ("2026.11.30", "2026.12.01", "ended"),            # 어제 종료
+    ("2027.01.14", None, "end_date_invalid"),         # 종료일 없음
+    ("2027.01.14", "2027-01-15", "end_date_invalid"), # 형식 이상
+    ("2027.01.14", "미정", "end_date_invalid"),
+])
+def test_target_auto_not_published_when_ended_or_unknown(pipeline, caplog, start, end, reason):
+    caplog.set_level("INFO")
+    s = pipeline([_raw(1, "요네즈 켄시 내한공연", "요네즈 켄시", start=start, end=end)], catalog=YONEZU)
+    assert s.published == [] and 1 in s.values          # pending 유지 (상태 변경 없음)
+    assert reason in caplog.text and "pending" in caplog.text
+
+
+@pytest.mark.parametrize("start, end", [
+    ("2026.12.02", "2026.12.02"),     # 오늘 종료 → 게시
+    ("2026.12.03", "2026.12.03"),     # 내일
+    ("2026.10.01", "2027.03.31"),     # 진행중 장기
+])
+def test_target_auto_published_when_ongoing_or_upcoming(pipeline, start, end):
+    s = pipeline([_raw(1, "요네즈 켄시 내한공연", "요네즈 켄시", start=start, end=end)], catalog=YONEZU)
+    assert s.published == [1001]
+
+
+def test_end_date_reason_pure():
+    from src.services.kopis_rules import end_date_reason
+    d = GATE_TODAY
+    assert end_date_reason({"end_date": "2026.12.01"}, d) == "ended"
+    assert end_date_reason({"end_date": "2026.12.02"}, d) is None
+    assert end_date_reason({}, d) == "end_date_invalid"
+    assert end_date_reason(None, d) == "end_date_invalid"

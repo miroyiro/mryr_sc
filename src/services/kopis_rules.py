@@ -22,11 +22,12 @@ import re
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
+from datetime import date
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
-from src.parsers.kopis_parser import cast_names
+from src.parsers.kopis_parser import cast_names, parse_kopis_date
 from src.services.auto_publish import KANA_RE, RULES_PATH, is_vocaloid
 
 Kind = Literal["hard_exclude", "target_auto", "target_review", "signal", "none"]
@@ -219,3 +220,13 @@ def resolve_artist_id(target: Target, catalog: dict[str, set[int]]) -> tuple[int
     if len(ids) == 1:
         return next(iter(ids)), None
     return None, ("target_not_in_catalog" if not ids else "target_catalog_ambiguous")
+
+
+# ---------------------------------------------------------------- 종료일 (게시 직전 검사)
+def end_date_reason(raw_data: dict[str, Any] | None, today: date) -> str | None:
+    """자동 게시 직전: 종료일이 없거나 형식 이상이면 'end_date_invalid', 지났으면 'ended', 괜찮으면 None.
+    종료일 = KOPIS 상세 prfpdto ('YYYY.MM.DD'). 오늘 종료는 통과."""
+    end = parse_kopis_date((raw_data or {}).get("end_date"))
+    if end is None:
+        return "end_date_invalid"
+    return "ended" if end < today else None
