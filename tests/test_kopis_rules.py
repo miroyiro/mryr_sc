@@ -473,3 +473,71 @@ def test_end_date_reason_pure():
     assert end_date_reason({"end_date": "2026.12.02"}, d) is None
     assert end_date_reason({}, d) == "end_date_invalid"
     assert end_date_reason(None, d) == "end_date_invalid"
+
+
+# =====================================================================
+# 저장 필터 matched_targets (수집기가 저장 직전에 부름) — 명단 57명 이름 정확 일치만 저장
+# =====================================================================
+from src.services.kopis_rules import matched_targets  # noqa: E402
+
+
+@pytest.mark.parametrize("title, cast, label", [
+    ("요네즈 켄시 내한공연", "", "米津玄師"),                 # 제목 한국어
+    ("2027 LIVE", "Kenshi Yonezu", "米津玄師"),              # 출연진 로마자
+    ("콘서트", "게스트, 米津玄師 / 밴드", "米津玄師"),           # 출연진 일본어 나열
+    ("YOASOBI(요아소비) ASIA TOUR", "", "YOASOBI"),
+])
+def test_save_filter_matches_target_names(title, cast, label):
+    assert [t.label for t in matched_targets(title, cast, rules=RULES)] == [label]
+
+
+@pytest.mark.parametrize("title, cast", [
+    ("쏜애플 콘서트: 디오라마 [고양]", "윤성현, 홍동균, 방요셉"),   # 명단 밖
+    ("Adore 크리스마스 콘서트", ""),                            # 'Ado' 부분 문자열
+    ("米津玄師ライブ2027", ""),                                 # 일본어 붙은 제목 = 정확 일치 아님 → 저장 안 함
+    ("", None),
+    (None, None),
+])
+def test_save_filter_drops_non_target(title, cast):
+    assert matched_targets(title, cast, rules=RULES) == ()
+
+
+def test_save_filter_keeps_tribute_and_review_marks_reason():
+    """트리뷰트·보컬로이드는 저장 필터가 아님: 저장되고, 가공 단계에서 검수 사유로 표시."""
+    title = "요네즈 켄시 트리뷰트 콘서트"
+    assert matched_targets(title, "", rules=RULES)
+    d = decide(title, "", rules=RULES)
+    assert d.kind == "target_review" and "tribute_or_cover" in d.reasons
+
+
+def test_save_filter_keeps_vocaloid_with_target_and_marks_hard_exclude():
+    title = "VOCALOID × YOASOBI 스페셜"
+    assert matched_targets(title, "", rules=RULES)
+    assert decide(title, "", rules=RULES).kind == "hard_exclude"
+
+
+def test_save_filter_keeps_excluded_name_with_target():
+    rules = _rules(_t("米津玄師", "Kenshi Yonezu", "요네즈 켄시"), exclude=["홍길동"])
+    assert matched_targets("요네즈 켄시 콘서트", "홍길동", rules=rules)
+    d = decide("요네즈 켄시 콘서트", "홍길동", rules=rules)
+    assert d.kind == "hard_exclude" and "excluded_name" in d.reasons
+
+
+def test_short_name_false_positive_lisa_ono_reproduced():
+    """오탐 재현: 제목 '리사 오노'(小野リサ)의 단어 '리사' 가 LiSA 한국어 별칭과 정확 일치 → 저장된다.
+    LiSA 는 auto_publish=false 라 target_review(target_ambiguous) → 자동 게시 없음, 사람이 승인 단계에서 거름."""
+    title = "리사 오노 내한공연 Bossa Nova Night"
+    assert [t.label for t in matched_targets(title, "", rules=RULES)] == ["LiSA"]
+    d = decide(title, "", rules=RULES)
+    assert d.kind == "target_review" and "target_ambiguous" in d.reasons
+
+
+def test_short_name_in_cast_as_full_name_is_not_matched():
+    """출연진은 이름 하나 전체로 비교 → '리사 오노' 는 '리사' 와 다름 (오탐은 제목 단어 구간에서만 생김)."""
+    assert matched_targets("Bossa Nova Night", "리사 오노", rules=RULES) == ()
+
+
+def test_lisa_ono_not_auto_published_even_in_catalog(pipeline):
+    cat = [CatalogName("artist", 9, "LiSA")]
+    s = pipeline([_raw(1, "리사 오노 내한공연", "")], catalog=cat)
+    assert s.published == [] and 1 in s.values

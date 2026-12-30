@@ -165,7 +165,8 @@ def _list_xml(ids):
 
 
 def _detail_xml(mt20id):
-    return (f"<dbs><db><mt20id>{mt20id}</mt20id><prfnm>t{mt20id}</prfnm><visit>Y</visit>"
+    """visit=Y + 타겟(요네즈 켄시) 출연 → 명단 필터를 통과하는 상세. 건너뜀·재시도 테스트는 저장 필터와 무관하게 유지."""
+    return (f"<dbs><db><mt20id>{mt20id}</mt20id><prfnm>t{mt20id}</prfnm><prfcast>요네즈 켄시</prfcast><visit>Y</visit>"
             f"<updatedate>2026-11-20 10:00:00</updatedate></db></dbs>")
 
 
@@ -681,3 +682,68 @@ def test_detail_404_still_not_retried(monkeypatch):
 def test_skip_limit_scales(total, limit):
     from src.collectors.api.kopis import skip_limit
     assert skip_limit(total) == limit
+
+
+# ---------- 저장 직전 명단 대조: 타겟 57명 이름 정확 일치하는 내한 공연만 ----------
+_MIXED = {
+    "PFA": ("요네즈 켄시 내한공연", "", "Y"),             # 타겟 → 저장
+    "PFB": ("쏜애플 콘서트", "윤성현, 홍동균", "Y"),        # 명단 밖 → 저장 안 함
+    "PFC": ("LIVE 2027", "YOASOBI", "N"),               # 타겟이지만 visit=N → 저장 안 함
+    "PFD": ("요네즈 켄시 트리뷰트 콘서트", "", "Y"),         # 트리뷰트도 저장 (검수 사유는 가공 단계)
+}
+
+
+def _collect_mixed(monkeypatch, rules=None):
+    monkeypatch.setattr(settings, "KOPIS_API_KEY", SecretStr("k"))
+
+    async def _no_sleep(_):
+        return None
+    monkeypatch.setattr(base_api_collector, "_sleep", _no_sleep)
+    calls: list[str] = []
+
+    def handler(req):
+        calls.append(req.url.path)
+        if req.url.path.endswith("/pblprfr"):
+            return httpx.Response(200, text=_list_xml(list(_MIXED)) if req.url.params["cpage"] == "1" else "<dbs></dbs>")
+        mt20id = req.url.path.rsplit("/", 1)[-1]
+        title, cast, visit = _MIXED[mt20id]
+        return httpx.Response(200, text=f"<dbs><db><mt20id>{mt20id}</mt20id><prfnm>{title}</prfnm>"
+                                        f"<prfcast>{cast}</prfcast><visit>{visit}</visit></db></dbs>")
+
+    async def run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            c = KopisCollector(_source(), client=client)
+            c.rules = rules
+            c.as_of = date(2026, 12, 1)
+            try:
+                return c, await c.collect(None, {"afterdate": "20261101", "period_from": "20261201",
+                                                 "period_to": "20261231"}), calls
+            except Exception as exc:  # noqa: BLE001
+                return c, exc, calls
+    return asyncio.run(run())
+
+
+def test_collect_saves_only_target_name_matches(monkeypatch):
+    c, result, calls = _collect_mixed(monkeypatch)
+    assert sorted(i.external_id for i in result.items) == ["PFA", "PFD"]
+    assert c.match_stats == {"visit_y": 3, "target": 2, "not_target": 1}
+    # 목록·상세 조회는 그대로 (명단 밖 PFB 도 상세는 부름 — 대조는 저장 직전)
+    assert sum(p.endswith("/PFB") for p in calls) == 1
+
+
+def test_collect_broken_rules_fails_before_any_request(monkeypatch):
+    from src.services import kopis_rules
+
+    def broken():
+        raise kopis_rules.RulesError("정규화 키 충돌")
+    monkeypatch.setattr(kopis_rules, "load_rules", broken)
+    _, result, calls = _collect_mixed(monkeypatch)
+    assert isinstance(result, kopis_rules.RulesError) and calls == []
+
+
+def test_collect_uses_injected_rules(monkeypatch):
+    from src.services.kopis_rules import build_rules
+    only_yoasobi = build_rules({"kopis_targets": [
+        {"ja": "YOASOBI", "romaji": "YOASOBI", "ko": "요아소비", "auto_publish": True, "memo": ""}]})
+    _, result, _ = _collect_mixed(monkeypatch, rules=only_yoasobi)
+    assert result.items == []          # PFC(YOASOBI)는 visit=N, 나머지는 이 명단 밖

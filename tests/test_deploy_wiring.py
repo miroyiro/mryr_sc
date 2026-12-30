@@ -564,7 +564,9 @@ def _kopis_pipeline(monkeypatch, st, ids, bad):
         mt20id = req.url.path.rsplit("/", 1)[-1]
         if mt20id in bad:
             return httpx.Response(404)
-        return httpx.Response(200, text=f"<dbs><db><mt20id>{mt20id}</mt20id><visit>Y</visit></db></dbs>")
+        # 타겟 출연(명단 필터 통과) — 이 테스트는 건너뜀 기록 배선만 봄
+        return httpx.Response(200, text=f"<dbs><db><mt20id>{mt20id}</mt20id><prfcast>LiSA</prfcast>"
+                                        f"<visit>Y</visit></db></dbs>")
     _use_mock_collector(monkeypatch, st, KopisCollector, handler)
     asyncio.run(collect_service.run_scrape_job(10))
 

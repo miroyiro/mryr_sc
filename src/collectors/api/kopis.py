@@ -1,6 +1,9 @@
 """KOPIS 공연 컬렉터 (준현). 규약: KopisCollector(source, client=None) · collect(target, params) · aclose().
 
-흐름: 31일 구간별 목록(afterdate 증분, shcate 장르) → 종료된 공연 제외(종료일 < 기준일) → 상세 → visit=Y(내한)만 → CollectedItem
+흐름: 31일 구간별 목록(afterdate 증분, shcate 장르) → 종료된 공연 제외(종료일 < 기준일) → 상세 → visit=Y(내한)만
+      → 타겟 57명 이름(일·영·한) 정확 일치(kopis_rules.matched_targets, 제목·출연진)만 → CollectedItem
+명단 밖 공연은 저장하지 않음 (이미 저장된 raw_item 은 지우지 않음). 명단 로드 실패(RulesError)는 목록 호출 전에 잡 실패.
+보컬로이드·제외 명단·트리뷰트는 저장 필터가 아님 → 가공 단계 kopis_rules.decide 가 검수 사유로 표시.
 기준일(as_of) = 실행 시점 KST 오늘. 테스트는 collector.as_of 로 고정. 종료일 불명은 수집(게시 단계에서 자동 게시만 막음).
 API 키: settings.KOPIS_API_KEY (SecretStr). URL 쿼리 service= 로 나가므로 실패 메시지는 base_api_collector 가 키 없이 만든다.
 DB 저장·이벤트 변환은 여기서 안 함 → collect_service(raw_item) · parsers/kopis_parser(event)
@@ -16,6 +19,7 @@ from src.collectors.types import CollectedItem, CollectResult
 from src.config.settings import settings
 from src.models import ScrapeTarget
 from src.parsers.kopis_parser import parse_kopis_date
+from src.services import kopis_rules
 from src.utils.time import KST
 
 log = logging.getLogger(__name__)
@@ -79,6 +83,8 @@ class KopisCollector(BaseApiCollector):
         self.as_of: date | None = None        # 기준일. None = 실행 시점 KST 오늘 (테스트에서 고정)
         self.detail_retry_waited = 0.0        # 이번 잡에서 상세 재시도로 기다린 초 (DETAIL_RETRY_BUDGET_SEC 와 비교)
         self.period_stats: dict[str, int] = {}
+        self.rules: kopis_rules.KopisRules | None = None   # None = 설정 파일 명단 (테스트에서 주입)
+        self.match_stats: dict[str, int] = {}
 
     def today(self) -> date:
         return self.as_of or datetime.now(KST).date()
@@ -112,6 +118,8 @@ class KopisCollector(BaseApiCollector):
         full=True: afterdate 를 보내지 않음 → 수정일 무관 전체. period_from/period_to 와 조합해 구간별 1회 백필 (afterdate 와 동시 지정 불가)."""
         params = params or {}
         today = self.today()
+        # 명단을 먼저 읽음: 잘못되면(RulesError) 외부 호출 없이 잡 실패 (전부 버리는 '0건 완료'로 덮지 않음)
+        rules = self.rules or kopis_rules.load_rules()
         full = bool(params.get("full"))
         if full and params.get("afterdate"):
             raise ValueError("full=true 와 afterdate 는 같이 쓸 수 없음")
@@ -165,7 +173,12 @@ class KopisCollector(BaseApiCollector):
         if too_many_skipped(total, len(self.skipped)):
             raise TooManySkipped(self._skip_summary(total))
 
-        return CollectResult(items=[self.to_item(d) for d in details])
+        # 저장 직전 명단 대조 (건너뜀 판정은 위에서 끝남 → 분모는 그대로 상세 호출 건수)
+        kept = [d for d in details if kopis_rules.matched_targets(d.get("title"), d.get("cast"), rules=rules)]
+        self.match_stats = {"visit_y": len(details), "target": len(kept), "not_target": len(details) - len(kept)}
+        log.info("kopis: 내한 %d건 → 명단 일치 %d, 명단 밖 %d (저장 안 함)",
+                 len(details), len(kept), len(details) - len(kept))
+        return CollectResult(items=[self.to_item(d) for d in kept])
 
     def _skip_summary(self, total: int, all_skipped: bool = False) -> str:
         head = ", ".join(f"{s['mt20id']}({s['status']})" for s in self.skipped[:5])

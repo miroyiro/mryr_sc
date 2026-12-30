@@ -165,6 +165,17 @@ def _exact_keys(title: str | None, cast: str | None) -> list[str]:
     return list(seen)
 
 
+def matched_targets(title: str | None, cast: str | None, *, rules: KopisRules) -> tuple[Target, ...]:
+    """제목·출연진에서 이름 전체가 정확히 일치한 타겟 (decide 와 같은 일치 규칙).
+    KOPIS 수집기의 저장 필터: 1개 이상이면 저장. 보컬로이드·제외 명단·트리뷰트는 여기서 보지 않음
+    (저장은 하고 가공 단계 decide 가 검수 사유로 표시). 짧은 이름 오탐(리사 오노 → LiSA)도 저장되며 사람이 승인 단계에서 거름."""
+    return _match(_exact_keys(title, cast), rules)
+
+
+def _match(keys: Iterable[str], rules: KopisRules) -> tuple[Target, ...]:
+    return tuple(dict.fromkeys(rules.key_index[k] for k in keys if k in rules.key_index))
+
+
 def decide(title: str | None, cast: str | None, *, rules: KopisRules, fuzzy_candidate: bool = False) -> KopisDecision:
     text = " ".join(filter(None, [title, cast]))
     keys = _exact_keys(title, cast)
@@ -177,7 +188,7 @@ def decide(title: str | None, cast: str | None, *, rules: KopisRules, fuzzy_cand
     if hard:
         return KopisDecision("hard_exclude", tuple(hard))
 
-    matched = tuple(dict.fromkeys(rules.key_index[k] for k in keys if k in rules.key_index))
+    matched = _match(keys, rules)
     if matched:
         # 트리뷰트·커버 공연은 원 아티스트 이름이 들어가도 그 아티스트 공연이 아님 → 자동 게시 X (출연진 일치여도)
         cover = ("tribute_or_cover",) if any(p in _phrase_norm(text) for p in rules.cover_phrases) else ()
