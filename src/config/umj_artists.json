@@ -1,0 +1,34 @@
+{
+  "version": 1,
+  "source": "umj",
+  "note": "UMJ 아티스트 시드 (인지도 기준). 구조만 — feed_url 은 전부 null. 2026-12-01 기준 UMJ 사이트가 Incapsula 봇 차단으로 robots.txt 에 403 (우리 UA) → 수집 안 함, 우회 X. 차단이 풀리고 실응답으로 확인한 URL 만 채운다 (slug 추측 금지). feed_url 이 null 인 항목은 대상으로 만들지 않는다.",
+  "artists": [
+    {
+      "name_ja": "Ado",
+      "name_ko": "아도",
+      "artist_id": null,
+      "feed_url": null,
+      "verified_at": null,
+      "priority": 1,
+      "memo": ""
+    },
+    {
+      "name_ja": "ヨルシカ",
+      "name_ko": "요루시카",
+      "artist_id": null,
+      "feed_url": null,
+      "verified_at": null,
+      "priority": 1,
+      "memo": ""
+    },
+    {
+      "name_ja": "back number",
+      "name_ko": "백넘버",
+      "artist_id": null,
+      "feed_url": null,
+      "verified_at": null,
+      "priority": 1,
+      "memo": ""
+    }
+  ]
+}
