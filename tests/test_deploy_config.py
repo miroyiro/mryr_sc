@@ -178,6 +178,13 @@ def test_admin_cli_is_in_image_but_other_scripts_are_not():
     """docker compose exec sc python -m scripts.create_admin 이 되려면 COPY 와 .dockerignore 예외가 짝이어야 함."""
     dockerfile = _code_lines((ROOT / "Dockerfile").read_text(encoding="utf-8"))
     ignore = _code_lines((ROOT / ".dockerignore").read_text(encoding="utf-8"))
-    assert "COPY --chown=app:app scripts/create_admin.py ./scripts/create_admin.py" in dockerfile
+    allowed = ("create_admin.py", "dump_kopis_visit.py")
+    for name in allowed:
+        assert f"COPY --chown=app:app scripts/{name} ./scripts/{name}" in dockerfile
+        assert ignore.index("scripts/*") < ignore.index(f"!scripts/{name}")   # 뒤의 ! 가 이김
     assert not any(ln.startswith("COPY") and ln.split()[-2] in ("scripts", "scripts/") for ln in dockerfile)
-    assert ignore.index("scripts/*") < ignore.index("!scripts/create_admin.py")   # 뒤의 ! 가 이김
+    # 이미지에 들어가는 scripts 는 이 둘뿐 (외부 사이트를 긁는 개발용 스크립트는 제외)
+    copied = {ln.split()[-2].removeprefix("scripts/") for ln in dockerfile
+              if ln.startswith("COPY") and ln.split()[-2].startswith("scripts/")}
+    unignored = {ln.removeprefix("!scripts/") for ln in ignore if ln.startswith("!scripts/")}
+    assert copied == unignored == set(allowed)

@@ -60,6 +60,7 @@ class BaseApiCollector:
         )
         delay_ms = int(source.cfg("delay_ms", self.default_delay_ms))
         self.gate = self._gates.setdefault(source.name, _SourceGate(delay_ms / 1000))
+        self.retry_waited = 0.0   # 이 컬렉터가 get() 재시도로 기다린 초 합계 (잡 단위 예산 계산용)
 
     async def aclose(self) -> None:
         if self._own_client:
@@ -117,6 +118,7 @@ class BaseApiCollector:
                             last, attempt, attempts, max_total_wait)
                 break
             waited += wait
+            self.retry_waited += wait
             log.warning("%s, attempt %d/%d failed, retry in %ss", last, attempt, attempts, wait)
             await _sleep(wait)
         assert last is not None

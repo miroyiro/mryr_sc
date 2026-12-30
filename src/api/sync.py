@@ -1,7 +1,9 @@
 """소스별 동기화 — api문서 '수집/API', '수집/스크래핑' 행.
 
   POST /internal/anissia/sync            {weeks?}                 (준현 컬렉터)
-  POST /internal/kopis/sync              {afterdate?, shcate?}    (준현 컬렉터)
+  POST /internal/kopis/sync              {afterdate?, shcate?, period_from?, period_to?, full?}  (준현 컬렉터)
+                                         afterdate: KOPIS 수정일 이후 갱신분 증분(기간 필터 아님), 생략 시 7일. full=true: afterdate 미전송(전체 1회)
+                                         period_*: YYYYMMDD — 조회 기간을 좁혀 백필을 나눠 돌림 (실패해도 그 구간만 손실)
   POST /internal/aniplus/news/sync                                (명주, sitemap)
   POST /internal/aniplus/simulcast/sync  {season?, season_year?}  (명주, Playwright)
   POST /internal/tmdb/sync               {limit?(≤50), region?}   (입력 = 최근 14일 애니시아 작품, services/tmdb_input)

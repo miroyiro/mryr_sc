@@ -1,17 +1,24 @@
 """KOPIS 공연 컬렉터 (준현). 규약: KopisCollector(source, client=None) · collect(target, params) · aclose().
 
-흐름: 31일 구간별 목록(afterdate 증분, shcate 장르) → 상세 → visit=Y(내한)만 → CollectedItem
+흐름: 31일 구간별 목록(afterdate 증분, shcate 장르) → 종료된 공연 제외(종료일 < 기준일) → 상세 → visit=Y(내한)만 → CollectedItem
+기준일(as_of) = 실행 시점 KST 오늘. 테스트는 collector.as_of 로 고정. 종료일 불명은 수집(게시 단계에서 자동 게시만 막음).
 API 키: settings.KOPIS_API_KEY (SecretStr). URL 쿼리 service= 로 나가므로 실패 메시지는 base_api_collector 가 키 없이 만든다.
 DB 저장·이벤트 변환은 여기서 안 함 → collect_service(raw_item) · parsers/kopis_parser(event)
 """
+import logging
+import math
 import xml.etree.ElementTree as ET
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from typing import Literal
 
 from src.collectors.base_api_collector import ApiError, BaseApiCollector, TooManySkipped
 from src.collectors.types import CollectedItem, CollectResult
 from src.config.settings import settings
 from src.models import ScrapeTarget
+from src.parsers.kopis_parser import parse_kopis_date
 from src.utils.time import KST
+
+log = logging.getLogger(__name__)
 
 BASE_URL = "http://www.kopis.or.kr/openApi/restful/pblprfr"
 # 사람이 보는 공연 상세 페이지 (event.source_url). mt20Id 하나만 (검색 상태 파라미터 붙이지 않음, 명주 확정)
@@ -31,10 +38,22 @@ DEFAULT_SHCATE = "CCCD"   # 대중음악 — 코드 확인 필요
 # 401·403(키·권한)·429(재시도 소진한 호출 한도)는 모든 항목에 똑같이 걸리는 문제라 건너뛰지 않고 잡 실패.
 NO_SKIP_STATUS = frozenset({401, 403, 429})
 # 건너뛴 게 이보다 많으면(>) 잡 실패: 조용히 '완료'로 끝나며 대부분을 놓치는 것 방지
-MAX_SKIP_COUNT = 20        # 개수 — 넘는 순간 남은 상세 호출 없이 바로 중단
-MAX_SKIP_RATIO = 0.2       # 비율 — 상세를 다 돈 뒤 판정
-RATIO_MIN_TOTAL = 10       # 비율은 상세 조회가 이 건수 이상일 때만 (4건 중 1건 = 25% 처럼 소량에서 잡이 실패하는 것 방지)
-# 건수와 상관없이 상세를 전부 건너뛰면 실패 (소량이라 위 두 기준에 안 걸려도 '0건 완료'로 덮지 않음)
+MAX_SKIP_COUNT = 20        # 개수 — 넘는 순간 남은 상세 호출 없이 바로 중단. 상세가 많으면 비례해서 커짐 (skip_limit)
+SKIP_COUNT_PER_TOTAL = 0.02  # 절대 상한 = max(20, ceil(상세 건수 × 2%)) — 수천 건 백필이 20건에 막히지 않게
+MAX_SKIP_RATIO = 0.2       # 비율 — 상세를 다 돈 뒤 판정 (상세 RATIO_MIN_TOTAL 건 이상일 때)
+RATIO_MIN_TOTAL = 10       # 이보다 적으면 비율 대신 '과반 건너뜀'이면 실패 (8건 중 5건처럼 소량에서 덮이는 것 방지)
+# 건수와 상관없이 상세를 전부 건너뛰면 실패 (소량이라 위 기준에 안 걸려도 '0건 완료'로 덮지 않음)
+# 분모 = 종료 공연을 뺀 뒤 실제로 상세를 부른 건수
+
+# 상세 400 재시도: 12/2 06:47 상세 400 20건, 같은 afterdate 의 06:17 은 0건 → 일시 오류 정황.
+# 총 3회(재시도 2회), 대기 2s→5s. 잡 전체 재시도 대기 합이 예산을 넘으면 이후 상세는 재시도 없이 바로 건너뜀.
+DETAIL_RETRY_STATUS = frozenset({400})
+DETAIL_BACKOFF = (2, 5)
+DETAIL_RETRY_BUDGET_SEC = 60
+
+# 목록 단계 종료 판정: 종료일 우선, 종료일이 없거나 형식이 이상할 때만 상태 보조
+ENDED_STATUS = "공연완료"
+PeriodClass = Literal["keep", "ended", "keep_unknown"]
 
 
 # 목록 호출 4xx 실패 메시지에 남길 요청 파라미터 — 화이트리스트. service(키)는 절대 넣지 않는다
@@ -43,7 +62,7 @@ ERROR_DETAIL_MAX = 200
 
 # 목록 호출 재시도: 06:00 스케줄에서 400 이 났다가 같은 요청 수동 재현은 성공 → 일시 오류로 보고 400 도 재시도.
 # 429·5xx·타임아웃은 base get() 이 원래 재시도. 총 3회(settings.HTTP_MAX_RETRIES), 대기 2s→5s, 대기 합 상한 15s.
-# 상세 호출은 제외 (상세 400 은 그 공연만 건너뜀, NO_SKIP_STATUS 참고). 401·403·404 등 나머지 4xx 는 재시도 안 함.
+# 상세 400 은 아래 DETAIL_* (잡 예산 안에서 재시도, 그래도 실패하면 그 공연만 건너뜀). 401·403·404 등 나머지 4xx 는 재시도 안 함.
 LIST_RETRY_STATUS = frozenset({400})
 LIST_BACKOFF = (2, 5)
 LIST_MAX_TOTAL_WAIT = 15
@@ -57,6 +76,12 @@ class KopisCollector(BaseApiCollector):
         super().__init__(*args, **kwargs)
         # 건너뛴 상세 {mt20id, status, message(키 없는 path)} → collect_service 가 scrape_error 로 남김
         self.skipped: list[dict] = []
+        self.as_of: date | None = None        # 기준일. None = 실행 시점 KST 오늘 (테스트에서 고정)
+        self.detail_retry_waited = 0.0        # 이번 잡에서 상세 재시도로 기다린 초 (DETAIL_RETRY_BUDGET_SEC 와 비교)
+        self.period_stats: dict[str, int] = {}
+
+    def today(self) -> date:
+        return self.as_of or datetime.now(KST).date()
 
     @property
     def api_key(self) -> str:
@@ -81,31 +106,54 @@ class KopisCollector(BaseApiCollector):
         return detail[:ERROR_DETAIL_MAX]
 
     async def collect(self, target: ScrapeTarget | None, params: dict | None = None) -> CollectResult:
-        """POST /internal/kopis/sync {afterdate?, shcate?} 또는 스케줄(params 없음)."""
+        """POST /internal/kopis/sync {afterdate?, shcate?, period_from?, period_to?} 또는 스케줄(params 없음).
+        period_from·period_to(YYYYMMDD): 조회 기간을 그 구간으로 좁힘 (백필을 나눠 돌릴 때 — 실패해도 그 구간만 손실).
+        afterdate = KOPIS 수정일 이후 갱신분만 받는 증분 필터 (공연 기간 필터 아님). 생략하면 기준일−7일.
+        full=True: afterdate 를 보내지 않음 → 수정일 무관 전체. period_from/period_to 와 조합해 구간별 1회 백필 (afterdate 와 동시 지정 불가)."""
         params = params or {}
-        afterdate = params.get("afterdate") or (
-            datetime.now(KST).date() - timedelta(days=DEFAULT_AFTERDATE_DAYS)
-        ).strftime("%Y%m%d")
+        today = self.today()
+        full = bool(params.get("full"))
+        if full and params.get("afterdate"):
+            raise ValueError("full=true 와 afterdate 는 같이 쓸 수 없음")
+        afterdate = None if full else (
+            params.get("afterdate") or (today - timedelta(days=DEFAULT_AFTERDATE_DAYS)).strftime("%Y%m%d"))
         shcate = params.get("shcate") or DEFAULT_SHCATE
+        periods = get_search_periods(today, period_from=params.get("period_from"), period_to=params.get("period_to"))
 
         # 날짜 구간 간 중복 공연 제거
         performance_map: dict[str, dict] = {}
-        for period in get_search_periods():
+        for period in periods:
             for item in await self.fetch_all(stdate=period["stdate"], eddate=period["eddate"],
                                              afterdate=afterdate, shcate=shcate):
                 if item.get("mt20id"):
                     performance_map[item["mt20id"]] = item
 
+        # 상세 호출 전에 종료된 공연 제외 (종료일 < 기준일). 종료일 불명은 수집
+        targets: list[str] = []
+        stats = {"listed": len(performance_map), "ended": 0, "unknown": 0}
+        for mt20id, item in performance_map.items():
+            c = classify_period(item, today)
+            if c == "ended":
+                stats["ended"] += 1
+                continue
+            stats["unknown"] += c == "keep_unknown"
+            targets.append(mt20id)
+        stats["detail"] = len(targets)
+        self.period_stats = stats
+        log.info("kopis: 목록 %d건 → 종료 제외 %d, 종료일 불명 %d, 상세 %d (기준일 %s, 구간 %d)",
+                 stats["listed"], stats["ended"], stats["unknown"], stats["detail"], today.isoformat(), len(periods))
+
         details = []
-        total = len(performance_map)
-        for mt20id in performance_map:
+        total = len(targets)
+        limit = skip_limit(total)
+        for mt20id in targets:
             try:
                 detail = await self.fetch_detail(mt20id)
             except ApiError as exc:
                 if exc.status is None or not 400 <= exc.status < 500 or exc.status in NO_SKIP_STATUS:
                     raise
                 self.skipped.append({"mt20id": mt20id, "status": exc.status, "message": str(exc)})
-                if len(self.skipped) > MAX_SKIP_COUNT:
+                if len(self.skipped) > limit:
                     raise TooManySkipped(self._skip_summary(total)) from exc
                 continue
             # 내한 공연만
@@ -114,7 +162,7 @@ class KopisCollector(BaseApiCollector):
 
         if total and len(self.skipped) == total:
             raise TooManySkipped(self._skip_summary(total, all_skipped=True))
-        if total >= RATIO_MIN_TOTAL and len(self.skipped) / total > MAX_SKIP_RATIO:
+        if too_many_skipped(total, len(self.skipped)):
             raise TooManySkipped(self._skip_summary(total))
 
         return CollectResult(items=[self.to_item(d) for d in details])
@@ -122,7 +170,8 @@ class KopisCollector(BaseApiCollector):
     def _skip_summary(self, total: int, all_skipped: bool = False) -> str:
         head = ", ".join(f"{s['mt20id']}({s['status']})" for s in self.skipped[:5])
         rule = ("전부 건너뜀" if all_skipped else
-                f"임계치(>{MAX_SKIP_COUNT}건 또는 >{MAX_SKIP_RATIO:.0%}, {RATIO_MIN_TOTAL}건 이상일 때) 초과")
+                f"임계치(>{skip_limit(total)}건, 또는 {RATIO_MIN_TOTAL}건 이상일 때 >{MAX_SKIP_RATIO:.0%}"
+                f" / 미만일 때 과반) 초과")
         return (f"kopis 상세 4xx 로 {len(self.skipped)}/{total}건 건너뜀 → {rule}: "
                 f"{head}{' …' if len(self.skipped) > 5 else ''}")
 
@@ -228,14 +277,16 @@ class KopisCollector(BaseApiCollector):
         return results
 
     async def fetch_detail(self, mt20id: str):
-        """KOPIS 공연 상세 정보 조회."""
-
-        response = await self.get(
-            f"{BASE_URL}/{mt20id}",
-            params={
-                "service": self.api_key,
-            },
-        )
+        """KOPIS 공연 상세 정보 조회. 400 은 잡 예산(DETAIL_RETRY_BUDGET_SEC) 안에서만 재시도 (2s→5s).
+        예산을 다 쓰면 예전처럼 400 은 바로 실패(→ collect 가 건너뜀), 429·5xx 는 base 기본 재시도."""
+        remaining = DETAIL_RETRY_BUDGET_SEC - self.detail_retry_waited
+        retry = {"retry_status": DETAIL_RETRY_STATUS, "backoff": DETAIL_BACKOFF,
+                 "max_total_wait": remaining} if remaining > 0 else {}
+        before = self.retry_waited
+        try:
+            response = await self.get(f"{BASE_URL}/{mt20id}", params={"service": self.api_key}, **retry)
+        finally:
+            self.detail_retry_waited += self.retry_waited - before
 
         return self.parse_detail(response.text)
 
@@ -305,13 +356,54 @@ class KopisCollector(BaseApiCollector):
 
         return result
 
-def get_search_periods():
-    """KOPIS 조회 기간을 31일 단위로 분리."""
+def skip_limit(total: int) -> int:
+    """상세 4xx 건너뜀 절대 상한: 20건, 상세가 많으면 2% 까지 (2,000건 → 40)."""
+    return max(MAX_SKIP_COUNT, math.ceil(total * SKIP_COUNT_PER_TOTAL))
 
-    today = datetime.now(KST).date()
 
-    start_date = today - timedelta(days=PAST_DAYS)
-    end_date = today + timedelta(days=FUTURE_DAYS)
+def too_many_skipped(total: int, skipped: int) -> bool:
+    """상세를 다 돈 뒤 판정. total = 종료 공연을 뺀, 실제로 상세를 부른 건수.
+    10건 이상: 20% 초과 / 10건 미만: 과반 초과 (비율 판정이 아예 안 돌아 소량 실패가 덮이는 것 방지)."""
+    if not total:
+        return False
+    if total >= RATIO_MIN_TOTAL:
+        return skipped / total > MAX_SKIP_RATIO
+    return skipped * 2 > total
+
+
+def classify_period(item: dict, today: date) -> PeriodClass:
+    """목록 1건이 기준일에 진행중·진행예정인가. 종료일(end_date='YYYY.MM.DD') 우선, 상태는 보조.
+    keep = 종료일 ≥ 기준일(오늘 종료 포함) / ended = 지남 / keep_unknown = 종료일 없음·형식 이상(수집, 자동 게시만 막힘)."""
+    end = parse_kopis_date(item.get("end_date"))
+    status = (item.get("performance_status") or "").strip()
+    if end is not None:
+        if end < today:
+            return "ended"
+        if status == ENDED_STATUS:
+            log.warning("kopis %s: 종료일 %s ≥ 기준일인데 상태 '%s' → 종료일 따름(수집)",
+                        item.get("mt20id"), end.isoformat(), status)
+        return "keep"
+    return "ended" if status == ENDED_STATUS else "keep_unknown"
+
+
+def _ymd(value: str, name: str) -> date:
+    try:
+        return datetime.strptime(value, "%Y%m%d").date()
+    except (TypeError, ValueError) as exc:
+        raise ValueError(f"{name} 는 YYYYMMDD: {value!r}") from exc
+
+
+def get_search_periods(today: date | None = None, *, period_from: str | None = None,
+                       period_to: str | None = None):
+    """KOPIS 조회 기간을 31일 단위로 분리. 기본 = 기준일−30 ~ +365 (13구간).
+    period_from·period_to(YYYYMMDD) 를 주면 그 구간만 (백필 분할용). 한쪽만 주면 다른 쪽은 기본값."""
+
+    today = today or datetime.now(KST).date()
+
+    start_date = _ymd(period_from, "period_from") if period_from else today - timedelta(days=PAST_DAYS)
+    end_date = _ymd(period_to, "period_to") if period_to else today + timedelta(days=FUTURE_DAYS)
+    if start_date > end_date:
+        raise ValueError(f"period_from({start_date}) 가 period_to({end_date}) 보다 늦음")
 
     periods = []
 
