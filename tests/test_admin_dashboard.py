@@ -35,7 +35,7 @@ PUBLIC_FORBIDDEN = {
 
 PUBLIC_X_KEYS = {"month", "month_reads", "est_spent_usd", "monthly_budget_usd", "budget_used_pct", "budget_state",
                  "cost_per_read_usd", "lookup_cost_usd", "lookup_cost_included", "worst_case_month_usd",
-                 "worst_case_per_account_usd", "accounts"}
+                 "worst_case_per_account_usd", "max_active_accounts", "accounts"}
 PUBLIC_ACCOUNT_KEYS = {"id", "handle", "state", "status", "is_verified", "last_crawled_at", "last_run_at",
                        "last_run_status", "month_reads", "month_collected", "est_cost_usd"}
 ADMIN_ACCOUNT_KEYS = PUBLIC_ACCOUNT_KEYS | {"last_error_type", "last_error_at"}
@@ -95,6 +95,13 @@ def test_public_x_dashboard_exact_fields(client):
     assert set(body["data"]) == PUBLIC_X_KEYS
     for acc in body["data"]["accounts"]:
         assert set(acc) == PUBLIC_ACCOUNT_KEYS
+
+
+def test_x_dashboard_max_active_accounts_follows_settings(client, monkeypatch):
+    """화면 'N/30' 의 30. 설정값을 그대로 공개 (5단계 결정). 설정을 바꾸면 응답도 따라간다."""
+    assert client.get(X).json()["data"]["max_active_accounts"] == settings.X_MAX_ACTIVE_ACCOUNTS
+    monkeypatch.setattr(settings, "X_MAX_ACTIVE_ACCOUNTS", 12)
+    assert client.get(X).json()["data"]["max_active_accounts"] == 12
 
 
 def test_x_dashboard_budget_math_reuses_x_budget(client):

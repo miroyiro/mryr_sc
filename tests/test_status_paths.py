@@ -15,7 +15,10 @@ from src.main import app
 from tests.admin_fake import PASSWORD, FakeReadStore
 
 STATIC = Path(__file__).parent.parent / "src" / "admin" / "static"
-FRONTEND_FILES = ("index.html", "app.js", "app.css")   # 정적 폴더의 다른 파일(이미지 등)은 보지 않음
+# 5단계: css/·js/ 하위 폴더로 나뉨 → 텍스트 프런트 파일 전부 (이미지 등 다른 파일은 보지 않음)
+FRONTEND_FILES = tuple(sorted(str(p.relative_to(STATIC)).replace("\\", "/")
+                              for p in STATIC.rglob("*") if p.suffix in (".html", ".js", ".css")))
+LOGO = "miroyiro-logo.jpg"
 
 
 @pytest.fixture
@@ -46,7 +49,7 @@ def test_status_page_served_with_security_headers(client):
     assert r.status_code == 200 and "text/html" in r.headers["content-type"]
     assert "default-src 'self'" in r.headers["content-security-policy"]
     assert r.headers["x-frame-options"] == "DENY"
-    assert client.get("/status/static/app.js").status_code == 200
+    assert client.get("/status/static/js/app.js").status_code == 200
     assert client.get("/status/api/me").headers["cache-control"] == "no-store"
 
 
@@ -71,7 +74,7 @@ def test_cookie_path_is_status(client):
 
 
 @pytest.mark.parametrize("path,expected", [
-    ("/status", True), ("/status/", True), ("/status/api/me", True), ("/status/static/app.js", True),
+    ("/status", True), ("/status/", True), ("/status/api/me", True), ("/status/static/js/app.js", True),
     ("/statusx", False), ("/status-old", False), ("/admin", False), ("/admin/api/me", False),
     ("/health", False), ("/", False),
 ])
@@ -85,29 +88,57 @@ def test_frontend_has_no_admin_path(name):
     assert "/admin" not in (STATIC / name).read_text(encoding="utf-8")
 
 
+def _read(name: str) -> str:
+    return (STATIC / name).read_text(encoding="utf-8")
+
+
+def _files(suffix: str) -> list[str]:
+    return [n for n in FRONTEND_FILES if n.endswith(suffix)]
+
+
 def test_index_assets_use_status_prefix():
-    html = (STATIC / "index.html").read_text(encoding="utf-8")
-    assert f'href="{paths.STATIC_PREFIX}/app.css"' in html
-    assert f'src="{paths.STATIC_PREFIX}/app.js"' in html
-    js = (STATIC / "app.js").read_text(encoding="utf-8")
-    assert f'fetch("{paths.API_PREFIX}"' in js
+    html = _read("index.html")
+    assert f'href="{paths.STATIC_PREFIX}/css/tokens.css"' in html
+    assert f'href="{paths.STATIC_PREFIX}/css/app.css"' in html
+    assert f'<script type="module" src="{paths.STATIC_PREFIX}/js/app.js">' in html
+    assert f'src="{paths.STATIC_PREFIX}/{LOGO}"' in html
+    assert f'fetch("{paths.API_PREFIX}"' in _read("js/api.js")
+    # fetch 는 api.js 한 곳에서만 (CSRF 헤더·401 처리 누락 방지)
+    assert [n for n in _files(".js") if "fetch(" in _read(n)] == ["js/api.js"]
 
 
 def test_frontend_references_are_absolute_status_paths():
     """4단계: / 에서도 같은 화면이 열린다 (Caddy rewrite, 주소창은 /). 상대경로면 / 기준으로 풀려 깨지므로
-    index.html 의 href·src, app.css 의 url(), app.js 의 fetch( 첫 인자는 전부 /status/ 로 시작해야 한다."""
+    HTML href·src, CSS url(), JS fetch(·import 경로는 전부 /status/ 로 시작해야 한다.
+    예외: '#' 으로 시작하는 문서 안 앵커·해시 라우트(#/, #/login, #main) — 서버로 가는 요청이 아님."""
     import re
-    html = (STATIC / "index.html").read_text(encoding="utf-8")
-    css = (STATIC / "app.css").read_text(encoding="utf-8")
-    js = (STATIC / "app.js").read_text(encoding="utf-8")
-    refs = re.findall(r'\b(?:href|src)\s*=\s*["\']([^"\']*)["\']', html)
-    refs += re.findall(r'url\(\s*["\']?([^"\')]*)', css)
-    fetches = re.findall(r'fetch\(\s*([^,)]*)', js)
-    assert refs and fetches
+    refs, imports, fetches = [], [], []
+    for name in _files(".html"):
+        refs += [r for r in re.findall(r'\b(?:href|src)\s*=\s*["\']([^"\']*)["\']', _read(name)) if not r.startswith("#")]
+    for name in _files(".css"):
+        refs += re.findall(r'url\(\s*["\']?([^"\')]*)', _read(name))
+    for name in _files(".js"):
+        js = _read(name)
+        fetches += re.findall(r'fetch\(\s*([^,)]*)', js)
+        imports += re.findall(r'\bfrom\s+["\']([^"\']+)["\']', js)
+        imports += re.findall(r'\bimport\s*\(\s*([^)]*)\)', js)
+        imports += re.findall(r'^\s*import\s+["\']([^"\']+)["\']', js, re.M)
+    assert refs and fetches and imports
     for ref in refs:
         assert ref.startswith(paths.UI_PREFIX + "/"), ref
     for arg in fetches:
         assert re.match(r'["\']' + re.escape(paths.UI_PREFIX + "/"), arg.strip()), arg
+    for spec in imports:
+        assert spec.strip("'\" ").startswith(paths.STATIC_PREFIX + "/js/"), spec
+
+
+def test_logo_served_and_original_design_images_not_referenced(client):
+    """로고는 ASCII 이름 복사본만 쓴다. 디자인 원본(image.jpg·한글 이름 PNG)은 어느 프런트 파일에도 안 나온다."""
+    r = client.get(f"{paths.STATIC_PREFIX}/{LOGO}")
+    assert r.status_code == 200 and r.headers["content-type"] == "image/jpeg"
+    for name in FRONTEND_FILES:
+        text = _read(name)
+        assert "image.jpg" not in text and ".png" not in text, name
 
 
 def test_rewritten_root_request_keeps_public_read_and_write_auth(client):
@@ -123,9 +154,8 @@ def test_rewritten_root_request_keeps_public_read_and_write_auth(client):
 
 def test_static_files_served_only_under_status_static(client):
     """5단계 전제: 정적 파일(로고·이미지 포함)은 /status/static/<파일명> 하나로만 서빙 → 프록시 허용 경로(/status/*) 안."""
-    assert client.get("/status/static/app.css").status_code == 200
-    for name in ("app.css", "app.js", "index.html"):
-        assert client.get(f"/static/{name}").status_code == 404
-    images = sorted(p.name for p in STATIC.iterdir() if p.suffix.lower() in (".png", ".jpg", ".jpeg", ".svg", ".webp"))
-    for name in images[:1]:                             # 이미지가 있으면 하나만 확인 (없어도 통과)
-        assert client.get(f"/status/static/{name}").status_code == 200
+    for name in ("css/app.css", "css/tokens.css", "js/app.js", LOGO):
+        assert client.get(f"/status/static/{name}").status_code == 200, name
+        assert client.get(f"/static/{name}").status_code == 404, name
+    for old in ("app.js", "app.css"):                   # 5단계에서 css/·js/ 로 옮김 → 옛 경로는 없음
+        assert client.get(f"/status/static/{old}").status_code == 404

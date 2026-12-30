@@ -184,16 +184,32 @@ def test_admin_page_served_with_security_headers(client):
     assert r.status_code == 200 and "text/html" in r.headers["content-type"]
     assert "default-src 'self'" in r.headers["content-security-policy"]
     assert r.headers["x-frame-options"] == "DENY"
-    assert client.get("/status/static/app.js").status_code == 200
+    assert client.get("/status/static/js/app.js").status_code == 200
     assert client.get("/status/api/me").headers["cache-control"] == "no-store"
 
 
+def _static_texts(suffix: str) -> dict[str, str]:
+    return {str(p.relative_to(STATIC)): p.read_text(encoding="utf-8") for p in STATIC.rglob(f"*{suffix}")}
+
+
 def test_frontend_has_no_inline_script_style_or_innerhtml():
-    html = (STATIC / "index.html").read_text(encoding="utf-8")
-    assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", html)    # src 없는 <script> = 인라인
-    assert "<style" not in html and " style=" not in html and "javascript:" not in html
-    assert not re.search(r"\son\w+=", html)                        # onclick= 같은 인라인 핸들러
-    js = (STATIC / "app.js").read_text(encoding="utf-8")
-    code = "\n".join(line.split("//")[0] for line in js.splitlines())   # 주석 제외
-    for bad in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval("):
-        assert bad not in code
+    """CSP default-src 'self' 에서 깨지거나 XSS 통로가 되는 것 금지. 5단계: css/·js/ 하위 파일 전부."""
+    htmls, scripts = _static_texts(".html"), _static_texts(".js")
+    assert htmls and len(scripts) >= 2
+    for name, html in htmls.items():
+        assert not re.search(r"<script(?![^>]*\bsrc=)[^>]*>", html), name   # src 없는 <script> = 인라인
+        assert "<style" not in html and " style=" not in html and "javascript:" not in html, name
+        assert not re.search(r"\son\w+=", html), name                       # onclick= 같은 인라인 핸들러
+    for name, js in scripts.items():
+        code = "\n".join(line.split("//")[0] for line in js.splitlines())   # 주석 제외
+        for bad in ("innerHTML", "outerHTML", "insertAdjacentHTML", "document.write", "eval(", "new Function",
+                    "setAttribute(\"style\"", "setAttribute('style'", ".style.", "cssText"):
+            assert bad not in code, (name, bad)
+
+
+def test_frontend_has_no_external_urls():
+    """외부 폰트·CDN·스크립트 없음 (CSP 'self' 로 어차피 막히지만 화면이 조용히 깨지지 않게)."""
+    for suffix in (".html", ".css", ".js"):
+        for name, text in _static_texts(suffix).items():
+            assert not re.search(r"https?://", text), name
+            assert "//fonts." not in text and "@import" not in text, name

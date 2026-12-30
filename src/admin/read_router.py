@@ -18,6 +18,7 @@ from src.admin.schemas import (
 )
 from src.api.deps import PageDep
 from src.collectors.api.x import DEFAULT_READ_CAP
+from src.config.settings import settings
 from src.services import x_budget
 
 router = APIRouter(prefix=API_PREFIX, tags=["admin:read"])
@@ -191,7 +192,8 @@ async def dashboard_x(viewer: ReaderDep, store: StoreDep) -> dict:
     common = dict(
         month=x_budget.month_start().strftime("%Y-%m"), month_reads=reads, monthly_budget_usd=budget,
         cost_per_read_usd=x_budget.COST_PER_READ_USD, lookup_cost_usd=x_budget.LOOKUP_COST_USD,
-        lookup_cost_included=False, **budget_summary(budget, reads),
+        lookup_cost_included=False, max_active_accounts=settings.X_MAX_ACTIVE_ACCOUNTS,
+        **budget_summary(budget, reads),
         **worst_case(source.config if source is not None else None, targets),
     )
     out = AdminXDashboard(**common, accounts=accounts) if admin else PublicXDashboard(**common, accounts=accounts)

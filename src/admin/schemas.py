@@ -5,8 +5,9 @@ Public*  : 비로그인(PUBLIC_READ=true) 응답. 여기 없는 필드는 절대
 Admin*   : 로그인 사용자 응답. 그래도 raw_data·content·stack·config 통째는 안 내보냄.
 """
 from datetime import datetime
+from typing import Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, ConfigDict
 
 
 # --- 비로그인 (화이트리스트) ---
@@ -131,6 +132,7 @@ class PublicXDashboard(BaseModel):
     lookup_cost_included: bool          # False: 위 조회 비용은 est_spent_usd 에 안 들어감
     worst_case_month_usd: float         # (active+검증 계정 수) × per_run_read_cap × 0.005 × 30 (하루 1회 가정)
     worst_case_per_account_usd: float   # 계정 1개가 늘 때 더해지는 최악 추정 (추가 확인창용)
+    max_active_accounts: int            # 활성 X 계정 상한 = settings.X_MAX_ACTIVE_ACCOUNTS (화면 'N/30' 의 30. 5단계 공개 결정)
     accounts: list[PublicXAccount]
 
 
@@ -169,3 +171,46 @@ class PreviewItem(BaseModel):
     venue: str | None
     status: str | None
     collected_at: datetime | None
+
+
+# --- 5-d KOPIS 검수 (로그인 전용, 화이트리스트) ---
+# raw_data 는 아래 문자열 몇 개만 골라 냄. 예매처(booking_sites)·포스터·가격·URL 은 절대 안 나감.
+class RuleVerdict(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    verdict: Literal["target_auto", "signal", "none"]   # can_auto_publish 결과를 화면용으로 묶은 값 (DB 저장 X)
+    reasons: list[str]                  # auto_publish 사유 코드 (visit_not_y · artist_unmatched · vocaloid …)
+    hard_excluded: bool                 # 보컬로이드 — 경고만, 승인은 막지 않음
+    jpop_hint: bool
+
+
+class ReviewItem(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    id: int
+    title: str
+    cast: str | None                    # raw_data.cast 원문 텍스트
+    cast_names: list[str]               # processed_item.keywords (출연진 분리)
+    start_at: str | None                # event_data.start_at (ISO, KST)
+    end_at: str | None
+    ended: bool                         # 종료일(없으면 시작일)이 오늘(KST) 이전 → 승인 불가
+    missing_dates: bool                 # event_data·start_at 없음 → 승인 불가 (편집은 범위 밖)
+    venue: str | None
+    area: str | None
+    genre: str | None
+    visit: str | None                   # 'Y' = 내한
+    performance_status: str | None
+    kopis_id: str | None                # raw_item.external_id (원본은 이 id 로 찾음. URL 은 내보내지 않음)
+    artist_matched: bool
+    confidence: float | None
+    rule: RuleVerdict
+    llm_suggestion: None = None         # 나중에 LLM 추천이 붙을 자리 (지금은 항상 null)
+    created_at: datetime
+
+
+class ReviewList(BaseModel):
+    data: list[ReviewItem]
+    meta: Page
+
+
+class ReviewResult(BaseModel):
+    id: int
+    status: Literal["published", "rejected"]
